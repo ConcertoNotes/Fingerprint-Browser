@@ -11,6 +11,7 @@ const {
   generateFernetKey,
   isValidFernetKey,
   parseErrorPayload,
+  SidecarManager,
 } = require("../sidecar");
 const {
   cookieToPortableItem,
@@ -51,6 +52,31 @@ test("Fernet secret key generator creates 44-char Python-compatible keys and per
       process.env.CPM_SECRET_KEY = origEnvKey;
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sidecar catalog receives the live Chromium version, not an inherited override", () => {
+  const manager = new SidecarManager({
+    isPackaged: false,
+    userDataDir: os.tmpdir(),
+    chromiumVersion: "134.0.6998.205",
+    distribution: { edition: "standard" },
+  });
+  const options = {
+    port: 12345,
+    dbPath: "/test/profiles.db",
+    secretKey: "test-key",
+    baseEnv: { CPM_EMBEDDED_CHROMIUM_VERSION: "999.0.0.0" },
+  };
+  assert.equal(manager.buildEnv(options).CPM_EMBEDDED_CHROMIUM_VERSION, "134.0.6998.205");
+  for (const version of [null, "unknown", "136", "136.0.0.0 invalid"]) {
+    const unknown = new SidecarManager({
+      isPackaged: false,
+      userDataDir: os.tmpdir(),
+      chromiumVersion: version,
+      distribution: { edition: "standard" },
+    });
+    assert.equal(unknown.buildEnv(options).CPM_EMBEDDED_CHROMIUM_VERSION, undefined);
   }
 });
 
@@ -177,6 +203,9 @@ function createMockElectronHarness() {
         cleared: false,
         async setProxy(cfg) {
           this.proxyConfig = cfg;
+        },
+        async closeAllConnections() {
+          this.closedConnections = (this.closedConnections || 0) + 1;
         },
         setUserAgent(ua, acceptLang) {
           this.userAgent = ua;
@@ -398,6 +427,7 @@ test("WorkspaceManager enforces per-profile proxy, scoped login auth, CDP order,
 
   const ses = harness.sessions.get(partitionNameForProfile("prof-1"));
   assert.deepEqual(ses.proxyConfig, {
+    mode: "fixed_servers",
     proxyRules: "http://127.0.0.1:41234",
     proxyBypassRules: "<-loopback>",
   });
@@ -636,12 +666,13 @@ test("WorkspaceManager supports detached DevTools via F12 / Cmd+Opt+I / Ctrl+Shi
   assert.equal(wc.closeDevToolsCalls, 3);
 });
 
-test("main.js declares all 4 anti-leak Chromium switches and electron-builder.yml matches packaging spec", () => {
+test("main.js allows direct DNS and disables speculative lookups, and electron-builder.yml matches packaging spec", () => {
   const mainSrc = fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8");
   assert.ok(mainSrc.includes('appendSwitch("disable-quic")'));
   assert.ok(mainSrc.includes('"force-webrtc-ip-handling-policy", "disable_non_proxied_udp"'));
   assert.ok(mainSrc.includes("AsyncDns,DnsOverHttps,WebRtcHideLocalIpsWithMdns"));
-  assert.ok(mainSrc.includes("MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"));
+  assert.ok(!mainSrc.includes('appendSwitch("host-resolver-rules"'));
+  assert.ok(mainSrc.includes('appendSwitch("blink-settings", "dnsPrefetchingEnabled=false")'));
   assert.ok(mainSrc.includes('handleTrusted("prism:toggle-devtools"'));
   assert.ok(mainSrc.includes("isTabDevToolsShortcut"));
   assert.ok(mainSrc.includes("网页开发者工具"));
@@ -656,4 +687,147 @@ test("main.js declares all 4 anti-leak Chromium switches and electron-builder.ym
   assert.ok(builderYml.includes("prism-browser-windows-${arch}-setup.exe"));
   assert.ok(builderYml.includes("oneClick: false"));
   assert.ok(builderYml.includes("allowToChangeInstallationDirectory: true"));
+});
+
+test("WorkspaceManager supports external kernel launches and multi-tab startup_urls", async () => {
+  const harness = createMockElectronHarness();
+  const mockSidecar = {
+    async prepareProfileSession(profileId) {
+      if (profileId === "prof-ext") {
+        return {
+          ok: true,
+          data: {
+            profile_id: profileId,
+            status: "running",
+            launch_mode: "external",
+            process_id: 98765,
+            kernel: {
+              id: "camoufox-158",
+              family: "firefox",
+              brand: "camoufox",
+              version: "158",
+              launch_mode: "external",
+            },
+            exit_ip: "198.51.100.7",
+            exit_country: "US",
+            exit_city: "Seattle",
+            isolation: {
+              os: "windows",
+              kernel_family: "firefox",
+              kernel_brand: "camoufox",
+              kernel_version: "158",
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          profile_id: profileId,
+          status: "ready",
+          launch_mode: "embedded",
+          proxy: null,
+          exit_ip: null,
+          exit_country: null,
+          exit_city: null,
+          startup_urls: ["https://example.com/", "https://whoer.net/"],
+          isolation: {
+            os: "windows",
+            kernel_family: "chromium",
+            kernel_brand: "edge",
+            kernel_version: 134,
+            timezone: "America/New_York",
+            languages: ["en-US", "en"],
+          },
+        },
+      };
+    },
+    async releaseProfileSession() {
+      return { ok: true };
+    },
+  };
+
+  const mgr = new WorkspaceManager({
+    mainWindow: harness.mainWindow,
+    sidecar: mockSidecar,
+    userDataDir: "",
+    sessionModule: harness.sessionModule,
+    WebContentsViewClass: harness.MockWebContentsView,
+    chromiumVersion: "135.0.7049.115",
+  });
+
+  // 1. External kernel returns external metadata and does not attach an embedded WebContentsView
+  const extRes = await mgr.openProfile("prof-ext");
+  assert.equal(extRes.ok, true);
+  assert.equal(extRes.external, true);
+  assert.equal(extRes.launchMode, "external");
+  assert.equal(extRes.processId, 98765);
+  assert.equal(extRes.kernel.brand, "camoufox");
+  assert.equal(harness.attachedViews.length, 0);
+  assert.equal(mgr.listWorkspaces().length, 0);
+
+  // 2. Embedded kernel opens all startup_urls as tabs and exposes kernel/os metadata
+  const embRes = await mgr.openProfile("prof-startup");
+  assert.equal(embRes.ok, true);
+  assert.equal(embRes.workspace.os, "windows");
+  assert.equal(embRes.workspace.kernelFamily, "chromium");
+  assert.equal(embRes.workspace.kernelBrand, "edge");
+  assert.equal(embRes.workspace.kernelVersion, 135); // actual runtime, not saved 134
+  assert.equal(embRes.workspace.tabs.length, 2);
+  assert.equal(embRes.workspace.tabs[0].url, "https://example.com/");
+  assert.equal(embRes.workspace.tabs[1].url, "https://whoer.net/");
+  const directSession = harness.sessions.get(partitionNameForProfile("prof-startup"));
+  assert.deepEqual(directSession.proxyConfig, { mode: "system" });
+  assert.equal(directSession.closedConnections, 1);
+
+  await mgr.closeProfile("prof-startup");
+});
+
+test("native Chrome launches never create an Electron partition or inject fingerprint overrides", async () => {
+  const harness = createMockElectronHarness();
+  const manager = new WorkspaceManager({
+    mainWindow: harness.mainWindow,
+    userDataDir: "",
+    sessionModule: harness.sessionModule,
+    WebContentsViewClass: harness.MockWebContentsView,
+    chromiumVersion: "134.0.6998.205",
+    sidecar: {
+      async prepareProfileSession() {
+        return { ok: true, data: {
+          launch_mode: "external",
+          process_id: 1234,
+          kernel: { id: "system:chrome", family: "chromium", brand: "chrome", version: "136.0.1.2" },
+          isolation: { kernel_version: 999, pinned_fingerprint: { user_agent: "spoofed" } },
+        } };
+      },
+    },
+  });
+  const result = await manager.openProfile("native-chrome");
+  assert.equal(result.ok, true);
+  assert.equal(result.external, true);
+  assert.equal(result.kernel.version, "136.0.1.2");
+  assert.equal(harness.sessions.size, 0, "No embedded cookie partition or header hooks");
+  assert.equal(harness.attachedViews.length, 0);
+  assert.deepEqual(manager.listWorkspaces(), []);
+});
+
+test("an incomplete proxy descriptor releases the session without opening a direct window", async () => {
+  const harness = createMockElectronHarness();
+  const released = [];
+  const mgr = new WorkspaceManager({
+    mainWindow: harness.mainWindow,
+    sessionModule: harness.sessionModule,
+    WebContentsViewClass: harness.MockWebContentsView,
+    sidecar: {
+      async prepareProfileSession() {
+        return { ok: true, data: { proxy: {} } };
+      },
+      async releaseProfileSession(id) { released.push(id); },
+    },
+  });
+  const result = await mgr.openProfile("bad-proxy");
+  assert.equal(result.ok, false);
+  assert.equal(harness.sessions.get(partitionNameForProfile("bad-proxy")).proxyConfig, null);
+  assert.deepEqual(mgr.listWorkspaces(), []);
+  assert.deepEqual(released, ["bad-proxy"]);
 });

@@ -1,5 +1,11 @@
 # Profile settings
 
+> **Architecture note:** The Camoufox settings below document the legacy Gecko
+> integration. Current Prism defaults to Electron's embedded Chromium and also
+> supports native Chrome / Edge windows. For browser-login troubleshooting and
+> which fingerprint settings apply in native mode, see
+> [login compatibility](login-compatibility.md).
+
 A profile's `browser_settings` control how Camoufox launches the browser. The
 manager sets **high-level constraints** and lets Camoufox generate a consistent
 fingerprint from them — it deliberately does not hand-pick the user agent or WebGL

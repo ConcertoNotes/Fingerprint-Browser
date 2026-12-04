@@ -10,9 +10,12 @@ from pydantic import BaseModel, Field
 
 from .chrome_presets import (
     DEFAULT_CHROME_MAJOR,
+    DEFAULT_FIREFOX_MAJOR,
     browser_major,
     is_outdated,
+    normalize_kernel_choice,
     normalize_pinned_fingerprint,
+    os_version_label,
     pin_cores,
     pin_gpu,
     pin_platform,
@@ -24,19 +27,42 @@ from .policy import BUILTIN_POLICY, IsolationPolicy
 
 
 class ProfileIsolation(BaseModel):
-    """Per-profile pinned hardware identity and strict isolation settings."""
+    """Per-profile pinned hardware identity, kernel selection, and strict isolation settings."""
 
     isolation_version: int = 1
     policy_version: str = BUILTIN_POLICY.policy_version
     tier: Literal["strict", "standard"] = "strict"
+    # Multi-kernel selection (SunBrowser Chromium / Edge vs FlowerBrowser Firefox / Camoufox)
+    kernel_family: Literal["chromium", "firefox"] = "chromium"
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] = "chrome"
+    kernel_version: int | None = None
+    kernel_id: str | None = None
+    # OS & platform detail
     os: Literal["macos", "windows", "linux"] = "macos"
+    os_version: str | None = None
+    architecture: Literal["x86", "arm"] | None = None
     preset_id: str | None = None
-    webrtc_policy: Literal["block", "spoof_exit"] = "block"
-    canvas_policy: Literal["stable_hardware", "session_noise"] = "stable_hardware"
+    # Anti-leak & fingerprint controls
+    webrtc_policy: Literal["block", "spoof_exit", "forward", "real"] = "block"
+    canvas_policy: Literal["stable_hardware", "session_noise", "off"] = "stable_hardware"
+    webgl_policy: Literal["stable_hardware", "session_noise", "off"] = "stable_hardware"
+    audio_policy: Literal["stable_hardware", "session_noise", "off"] = "stable_hardware"
+    client_rects_policy: Literal["stable_hardware", "session_noise", "off"] = "stable_hardware"
+    fonts_policy: Literal["os_preset", "custom", "off"] = "os_preset"
+    media_devices_policy: Literal["spoof", "real", "block"] = "spoof"
+    speech_voices_policy: Literal["os_preset", "off"] = "os_preset"
     locale_mode: Literal["fixed", "follow_exit"] = "fixed"
     languages: list[str] = Field(default_factory=lambda: ["en-US", "en"])
     timezone_mode: Literal["fixed", "follow_exit"] = "fixed"
     timezone: str | None = "America/Los_Angeles"
+    geolocation_mode: Literal["follow_exit", "custom", "prompt", "block"] = "follow_exit"
+    geolocation: dict[str, float] | None = None
+    do_not_track: Literal["default", "on", "off"] = "default"
+    port_scan_protection: bool = True
+    port_scan_allowlist: list[int] = Field(default_factory=list)
+    device_name: str | None = None
+    mac_address: str | None = None
+    startup_urls: list[str] = Field(default_factory=list)
     install_webrtc_guard: bool = True
     window_size: tuple[int, int] = (1366, 860)
     pinned_fingerprint: dict[str, Any] = Field(default_factory=dict)
@@ -151,6 +177,20 @@ def summarize_isolation(
     fonts = pin.get("fonts")
     pinned_os_name = pinned_os(pin)
     fp_hash = model.fingerprint_hash or compute_fingerprint_hash(pin)
+    family, brand = normalize_kernel_choice(model.kernel_family, model.kernel_brand)
+    major = model.kernel_version or browser_major(pin)
+    installed_major = DEFAULT_FIREFOX_MAJOR if family == "firefox" else DEFAULT_CHROME_MAJOR
+    os_ver = model.os_version or (
+        str(pin.get("platform_version")) if pin.get("platform_version") else None
+    )
+    arch = model.architecture or (str(pin.get("architecture")) if pin.get("architecture") else None)
+    brand_display = {
+        "chrome": "Chrome",
+        "edge": "Edge",
+        "camoufox": "Camoufox",
+        "firefox": "Firefox",
+    }[brand]
+    kernel_label = f"{brand_display} {major}" if major else brand_display
 
     return {
         "isolation_version": model.isolation_version,
@@ -160,19 +200,43 @@ def summarize_isolation(
             active_policy_version and model.policy_version != active_policy_version
         ),
         "tier": model.tier,
+        "kernel_family": family,
+        "kernel_brand": brand,
+        "kernel_version": major,
+        "kernel_id": model.kernel_id,
+        "kernel_label": kernel_label,
         "os": model.os,
+        "os_version": os_ver,
+        "architecture": arch,
+        "os_label": os_version_label(model.os, os_ver, arch),
         "preset_id": model.preset_id,
         "webrtc_policy": model.webrtc_policy,
         "canvas_policy": model.canvas_policy,
+        "webgl_policy": model.webgl_policy,
+        "audio_policy": model.audio_policy,
+        "client_rects_policy": model.client_rects_policy,
+        "fonts_policy": model.fonts_policy,
+        "media_devices_policy": model.media_devices_policy,
+        "speech_voices_policy": model.speech_voices_policy,
         "locale_mode": model.locale_mode,
         "languages": list(model.languages),
         "timezone_mode": model.timezone_mode,
         "timezone": model.timezone,
+        "geolocation_mode": model.geolocation_mode,
+        "geolocation": dict(model.geolocation) if isinstance(model.geolocation, dict) else None,
+        "do_not_track": model.do_not_track,
+        "port_scan_protection": model.port_scan_protection,
+        "port_scan_allowlist": list(model.port_scan_allowlist),
+        "device_name": model.device_name or pin.get("device_name"),
+        "mac_address": model.mac_address or pin.get("mac_address"),
+        "startup_urls": list(model.startup_urls),
         "install_webrtc_guard": model.install_webrtc_guard,
         "window_size": [model.window_size[0], model.window_size[1]],
         "fingerprint_hash": fp_hash,
         "pinned": bool(pin),
         "screen": f"{width}x{height}" if width and height else None,
+        "device_pixel_ratio": pin.get("device_pixel_ratio"),
+        "device_memory": pin.get("device_memory"),
         "gpu": renderer,
         "vendor": vendor,
         "hardware_concurrency": pin_cores(pin),
@@ -180,9 +244,9 @@ def summarize_isolation(
         "user_agent": pin_user_agent(pin),
         "font_count": len(fonts) if isinstance(fonts, list) else None,
         "property_count": len(pin),
-        "browser_major": browser_major(pin),
-        "installed_major": DEFAULT_CHROME_MAJOR,
-        "browser_outdated": is_outdated(pin, DEFAULT_CHROME_MAJOR),
+        "browser_major": major,
+        "installed_major": installed_major,
+        "browser_outdated": is_outdated(pin, installed_major),
         "pinned_os": pinned_os_name,
         "os_mismatch": bool(pinned_os_name and pinned_os_name != model.os),
     }

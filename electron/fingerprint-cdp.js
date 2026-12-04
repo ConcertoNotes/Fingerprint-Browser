@@ -1,22 +1,14 @@
 "use strict";
 
-const DEFAULT_CHROME_VERSION = "135.0.7049.115";
 const DEFAULT_TIMEZONE = "America/Los_Angeles";
 const DEFAULT_LANGUAGES = ["en-US", "en"];
 
-function parseChromeMajor(chromiumVersion) {
-  const raw = String(chromiumVersion || DEFAULT_CHROME_VERSION).trim();
-  const match = raw.match(/^(\d+)(?:\.\d+){0,3}/);
-  return match ? Number(match[1]) : 135;
-}
-
 function normalizeFullChromeVersion(chromiumVersion) {
-  const raw = String(chromiumVersion || DEFAULT_CHROME_VERSION).trim();
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(raw)) {
-    return raw;
+  const raw = String(chromiumVersion || "").trim();
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(raw)) {
+    throw new Error("无法确定内置 Chromium 的真实版本，请重新启动桌面应用。");
   }
-  const major = parseChromeMajor(raw);
-  return `${major}.0.0.0`;
+  return raw;
 }
 
 function normalizeOsFamily(osHint, platformHint) {
@@ -95,9 +87,11 @@ function mapNavigatorPlatform(osFamily, rawPlatform) {
   return osDefaults(osFamily).navigatorPlatform;
 }
 
-function sanitizeChromeUserAgent(rawUa, osFamily, chromeMajor) {
+function sanitizeChromeUserAgent(rawUa, osFamily, chromeMajor, kernelBrand = "chrome") {
   const defaults = osDefaults(osFamily);
-  const fallback = `Mozilla/5.0 (${defaults.uaPlatformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+  const baseChrome = `Mozilla/5.0 (${defaults.uaPlatformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+  const fallback =
+    kernelBrand === "edge" ? `${baseChrome} Edg/${chromeMajor}.0.0.0` : baseChrome;
   if (typeof rawUa !== "string" || !rawUa.trim()) {
     return fallback;
   }
@@ -113,8 +107,17 @@ function sanitizeChromeUserAgent(rawUa, osFamily, chromeMajor) {
     return fallback;
   }
 
-  // Pin UA Chrome version to actual embedded Chromium major so TLS/HTTP2/JS version never drifts.
+  // Align UA Chrome/Edge version to resolved target major.
   cleaned = cleaned.replace(/Chrome\/\d+(?:\.\d+){0,3}/i, `Chrome/${chromeMajor}.0.0.0`);
+  if (kernelBrand === "edge") {
+    if (/Edg\/\d+/i.test(cleaned)) {
+      cleaned = cleaned.replace(/Edg\/\d+(?:\.\d+){0,3}/i, `Edg/${chromeMajor}.0.0.0`);
+    } else {
+      cleaned = `${cleaned} Edg/${chromeMajor}.0.0.0`;
+    }
+  } else {
+    cleaned = cleaned.replace(/\s+Edg\/\d+(?:\.\d+){0,3}/gi, "");
+  }
   return cleaned;
 }
 
@@ -159,16 +162,32 @@ function buildChromeIdentity(isolation = {}, chromiumVersion = process.versions.
       ? iso.pinned_fingerprint
       : {};
 
+  // A saved profile may request a different version, but CDP cannot replace
+  // Electron's engine. Always report the real runtime in both UA and Client Hints.
   const fullChromeVersion = normalizeFullChromeVersion(chromiumVersion);
-  const chromeMajor = parseChromeMajor(fullChromeVersion);
+  const chromeMajor = Number(fullChromeVersion.split(".")[0]);
+
+  const kernelBrand =
+    String(iso.kernel_brand || pinned.kernel_brand || "chrome").toLowerCase() === "edge"
+      ? "edge"
+      : "chrome";
   const osFamily = normalizeOsFamily(iso.os, pinned.platform);
   const defaults = osDefaults(osFamily);
 
-  const userAgent = sanitizeChromeUserAgent(pinned.user_agent, osFamily, chromeMajor);
+  const userAgent = sanitizeChromeUserAgent(
+    pinned.user_agent,
+    osFamily,
+    chromeMajor,
+    kernelBrand
+  );
   const navigatorPlatform = mapNavigatorPlatform(osFamily, pinned.platform);
   const chPlatform = mapChPlatform(osFamily, pinned.platform);
-  const platformVersion = String(pinned.platform_version || defaults.platformVersion);
-  const architecture = String(pinned.architecture || defaults.architecture);
+  const platformVersion = String(
+    iso.os_version || pinned.platform_version || defaults.platformVersion
+  );
+  const architecture = String(
+    iso.architecture || pinned.architecture || defaults.architecture
+  );
   const bitness = String(pinned.bitness || defaults.bitness);
   const model = String(pinned.model || "");
   const mobile = Boolean(pinned.mobile ?? false);
@@ -185,13 +204,14 @@ function buildChromeIdentity(isolation = {}, chromiumVersion = process.versions.
       : DEFAULT_TIMEZONE;
 
   const grease = greaseBrandForMajor(chromeMajor);
+  const primaryBrandName = kernelBrand === "edge" ? "Microsoft Edge" : "Google Chrome";
   const brands = [
-    { brand: "Google Chrome", version: String(chromeMajor) },
+    { brand: primaryBrandName, version: String(chromeMajor) },
     { brand: grease.brand, version: grease.version },
     { brand: "Chromium", version: String(chromeMajor) },
   ];
   const fullVersionList = [
-    { brand: "Google Chrome", version: fullChromeVersion },
+    { brand: primaryBrandName, version: fullChromeVersion },
     { brand: grease.brand, version: `${grease.version}.0.0.0` },
     { brand: "Chromium", version: fullChromeVersion },
   ];
@@ -231,15 +251,59 @@ function buildChromeIdentity(isolation = {}, chromiumVersion = process.versions.
 
   const webglVendor = String(pinned.webgl_vendor || defaults.webglVendor);
   const webglRenderer = String(pinned.webgl_renderer || defaults.webglRenderer);
-  const canvasSeed = String(pinned.canvas_seed || iso.fingerprint_hash || "prism-default-canvas");
-  const audioSeed = String(pinned.audio_seed || iso.fingerprint_hash || "prism-default-audio");
-  const webglSeed = String(pinned.webgl_seed || iso.fingerprint_hash || "prism-default-webgl");
   const webrtcPolicy = String(iso.webrtc_policy || "block").toLowerCase();
   const canvasPolicy = String(iso.canvas_policy || "stable_hardware").toLowerCase();
+  const webglPolicy = String(iso.webgl_policy || "stable_hardware").toLowerCase();
+  const audioPolicy = String(iso.audio_policy || "stable_hardware").toLowerCase();
+  const clientRectsPolicy = String(iso.client_rects_policy || "stable_hardware").toLowerCase();
+  const sessionNonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const rawCanvasSeed = String(pinned.canvas_seed || iso.fingerprint_hash || "prism-default-canvas");
+  const rawAudioSeed = String(pinned.audio_seed || iso.fingerprint_hash || "prism-default-audio");
+  const rawWebglSeed = String(pinned.webgl_seed || iso.fingerprint_hash || "prism-default-webgl");
+  const rawRectsSeed = String(
+    pinned.client_rects_seed || iso.fingerprint_hash || "prism-default-rects"
+  );
+  const canvasSeed = canvasPolicy === "session_noise" ? `${rawCanvasSeed}:${sessionNonce}` : rawCanvasSeed;
+  const audioSeed = audioPolicy === "session_noise" ? `${rawAudioSeed}:${sessionNonce}` : rawAudioSeed;
+  const webglSeed = webglPolicy === "session_noise" ? `${rawWebglSeed}:${sessionNonce}` : rawWebglSeed;
+  const clientRectsSeed =
+    clientRectsPolicy === "session_noise" ? `${rawRectsSeed}:${sessionNonce}` : rawRectsSeed;
+  const fontsPolicy = String(iso.fonts_policy || "os_preset").toLowerCase();
+  const mediaDevicesPolicy = String(iso.media_devices_policy || "spoof").toLowerCase();
+  const speechVoicesPolicy = String(iso.speech_voices_policy || "os_preset").toLowerCase();
+  const geolocationMode = String(iso.geolocation_mode || "follow_exit").toLowerCase();
+  const rawGeo = iso.geolocation && typeof iso.geolocation === "object" ? iso.geolocation : null;
+  const geolocation =
+    rawGeo &&
+    Number.isFinite(Number(rawGeo.latitude)) &&
+    Number.isFinite(Number(rawGeo.longitude))
+      ? {
+          latitude: Number(rawGeo.latitude),
+          longitude: Number(rawGeo.longitude),
+          accuracy: Number.isFinite(Number(rawGeo.accuracy)) ? Number(rawGeo.accuracy) : 35,
+        }
+      : null;
+  const doNotTrack = String(iso.do_not_track || "default").toLowerCase();
+  const portScanProtection = iso.port_scan_protection !== false;
+  const portScanAllowlist = Array.isArray(iso.port_scan_allowlist)
+    ? iso.port_scan_allowlist
+        .map((p) => Number(p))
+        .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+    : [];
   const fonts = Array.isArray(pinned.fonts) ? pinned.fonts.filter((f) => typeof f === "string") : [];
+  const rawMedia =
+    pinned.media_devices && typeof pinned.media_devices === "object"
+      ? pinned.media_devices
+      : { audioinput: 1, audiooutput: 2, videoinput: 1 };
+  const mediaDevices = {
+    audioinput: Math.max(0, Math.min(4, Number(rawMedia.audioinput ?? 1) || 0)),
+    audiooutput: Math.max(0, Math.min(4, Number(rawMedia.audiooutput ?? 2) || 0)),
+    videoinput: Math.max(0, Math.min(4, Number(rawMedia.videoinput ?? 1) || 0)),
+  };
 
   return {
     osFamily,
+    kernelBrand,
     chromeMajor,
     fullChromeVersion,
     userAgent,
@@ -268,9 +332,22 @@ function buildChromeIdentity(isolation = {}, chromiumVersion = process.versions.
       canvas: canvasSeed,
       audio: audioSeed,
       webgl: webglSeed,
+      clientRects: clientRectsSeed,
     },
     webrtcPolicy,
     canvasPolicy,
+    webglPolicy,
+    audioPolicy,
+    clientRectsPolicy,
+    fontsPolicy,
+    mediaDevicesPolicy,
+    speechVoicesPolicy,
+    geolocationMode,
+    geolocation,
+    doNotTrack,
+    portScanProtection,
+    portScanAllowlist,
+    mediaDevices,
     fonts,
     fingerprintHash: String(iso.fingerprint_hash || ""),
   };
@@ -282,6 +359,7 @@ function buildChromeIdentity(isolation = {}, chromiumVersion = process.versions.
  */
 function buildFingerprintInjectionScript(identity) {
   const cfg = {
+    osFamily: identity.osFamily || "macos",
     languages: identity.languages,
     locale: identity.locale,
     navigatorPlatform: identity.navigatorPlatform,
@@ -292,6 +370,18 @@ function buildFingerprintInjectionScript(identity) {
     seeds: identity.seeds,
     webrtcPolicy: identity.webrtcPolicy,
     canvasPolicy: identity.canvasPolicy,
+    webglPolicy: identity.webglPolicy || "stable_hardware",
+    audioPolicy: identity.audioPolicy || "stable_hardware",
+    clientRectsPolicy: identity.clientRectsPolicy || "stable_hardware",
+    fontsPolicy: identity.fontsPolicy || "os_preset",
+    fonts: Array.isArray(identity.fonts) ? identity.fonts : [],
+    mediaDevicesPolicy: identity.mediaDevicesPolicy || "spoof",
+    mediaDevices: identity.mediaDevices || { audioinput: 1, audiooutput: 2, videoinput: 1 },
+    speechVoicesPolicy: identity.speechVoicesPolicy || "os_preset",
+    geolocationMode: identity.geolocationMode || "follow_exit",
+    doNotTrack: identity.doNotTrack || "default",
+    portScanProtection: identity.portScanProtection !== false,
+    portScanAllowlist: Array.isArray(identity.portScanAllowlist) ? identity.portScanAllowlist : [],
   };
 
   const serializedConfig = JSON.stringify(cfg).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
@@ -366,6 +456,12 @@ function buildFingerprintInjectionScript(identity) {
     const frozenLangs = Object.freeze([...CFG.languages]);
     defineGetter(navProto, "languages", frozenLangs);
     defineGetter(navProto, "language", CFG.languages[0] || "en-US");
+    defineGetter(navProto, "maxTouchPoints", 0);
+    if (CFG.doNotTrack === "on") {
+      defineGetter(navProto, "doNotTrack", "1");
+    } else if (CFG.doNotTrack === "off") {
+      defineGetter(navProto, "doNotTrack", null);
+    }
     Object.defineProperty(navProto, "getBattery", {
       value: undefined,
       writable: true,
@@ -495,7 +591,7 @@ function buildFingerprintInjectionScript(identity) {
   }
 
   // 4. WebGL1 & WebGL2 vendor/renderer spoofing + deterministic subtle readPixels noise
-  try {
+  if (CFG.webglPolicy !== "off") try {
     const webglSeedInt = hashSeed("webgl:" + CFG.seeds.webgl);
     const patchWebGLProto = (proto) => {
       if (!proto) return;
@@ -559,7 +655,7 @@ function buildFingerprintInjectionScript(identity) {
   } catch (_) {}
 
   // 5. AudioContext deterministic subtle noise
-  try {
+  if (CFG.audioPolicy !== "off") try {
     const audioSeedInt = hashSeed("audio:" + CFG.seeds.audio);
     if (typeof AudioBuffer !== "undefined" && AudioBuffer.prototype.getChannelData) {
       const perturbedBuffers = new WeakSet();
@@ -623,6 +719,283 @@ function buildFingerprintInjectionScript(identity) {
       }
     }
   }
+
+  // 7. ClientRects deterministic sub-pixel noise
+  if (CFG.clientRectsPolicy !== "off") {
+    try {
+      const rectRand = makePrng(hashSeed("rects:" + (CFG.seeds.clientRects || CFG.seeds.canvas)));
+      const dx = (rectRand() - 0.5) * 0.0008;
+      const dy = (rectRand() - 0.5) * 0.0008;
+      const jitterRect = (rect) => {
+        if (!rect || typeof rect.width !== "number") return rect;
+        if (rect.width === 0 && rect.height === 0) return rect;
+        const x = (rect.x ?? rect.left ?? 0) + dx;
+        const y = (rect.y ?? rect.top ?? 0) + dy;
+        const width = rect.width + dx;
+        const height = rect.height + dy;
+        if (typeof DOMRect !== "undefined") {
+          return new DOMRect(x, y, width, height);
+        }
+        return {
+          x,
+          y,
+          top: y,
+          left: x,
+          right: x + width,
+          bottom: y + height,
+          width,
+          height,
+          toJSON() {
+            return { x, y, top: y, left: x, right: x + width, bottom: y + height, width, height };
+          },
+        };
+      };
+      const patchRectProto = (proto) => {
+        if (!proto) return;
+        if (typeof proto.getBoundingClientRect === "function") {
+          const orig = proto.getBoundingClientRect;
+          const wrapped = function getBoundingClientRect() {
+            return jitterRect(orig.call(this));
+          };
+          markNative(wrapped, "getBoundingClientRect");
+          proto.getBoundingClientRect = wrapped;
+        }
+        if (typeof proto.getClientRects === "function") {
+          const origList = proto.getClientRects;
+          const wrappedList = function getClientRects() {
+            const list = origList.call(this);
+            const arr = [];
+            for (let i = 0; i < list.length; i++) {
+              arr.push(jitterRect(list[i]));
+            }
+            arr.item = (idx) => arr[idx] || null;
+            return arr;
+          };
+          markNative(wrappedList, "getClientRects");
+          proto.getClientRects = wrappedList;
+        }
+      };
+      if (typeof Element !== "undefined") patchRectProto(Element.prototype);
+      if (typeof Range !== "undefined") patchRectProto(Range.prototype);
+    } catch (_) {}
+  }
+
+  // 8. Font enumeration allowlist aligned with emulated OS
+  if (CFG.fontsPolicy !== "off" && Array.isArray(CFG.fonts) && CFG.fonts.length > 0) {
+    try {
+      const allowedFonts = new Set(CFG.fonts.map((f) => String(f).trim().toLowerCase()));
+      const genericFonts = new Set([
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "ui-sans-serif",
+        "ui-serif",
+        "ui-monospace",
+        "emoji",
+      ]);
+      if (document && document.fonts && typeof document.fonts.check === "function") {
+        const origCheck = document.fonts.check.bind(document.fonts);
+        const wrappedCheck = function check(fontSpec, text) {
+          try {
+            const familyMatch = String(fontSpec || "").match(/(?:["']([^"']+)["']|\s+([A-Za-z][A-Za-z0-9\s-]+))\s*$/);
+            const family = (familyMatch && (familyMatch[1] || familyMatch[2]) || "").trim().toLowerCase();
+            if (family && !genericFonts.has(family) && !allowedFonts.has(family)) {
+              return false;
+            }
+          } catch (_) {}
+          return origCheck(fontSpec, text);
+        };
+        markNative(wrappedCheck, "check");
+        Object.defineProperty(document.fonts, "check", {
+          value: wrappedCheck,
+          writable: true,
+          configurable: true,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // 9. MediaDevices enumeration spoofing / blocking
+  if (CFG.mediaDevicesPolicy !== "real") {
+    try {
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+        const mediaRand = makePrng(hashSeed("media:" + CFG.seeds.audio));
+        const makeId = () => {
+          let hex = "";
+          for (let i = 0; i < 64; i++) {
+            hex += Math.floor(mediaRand() * 16).toString(16);
+          }
+          return hex;
+        };
+        const fakeList = [];
+        if (CFG.mediaDevicesPolicy === "spoof") {
+          const groupA = makeId();
+          const groupV = makeId();
+          const counts = CFG.mediaDevices || { audioinput: 1, audiooutput: 2, videoinput: 1 };
+          for (let i = 0; i < (counts.audioinput || 0); i++) {
+            fakeList.push({
+              deviceId: i === 0 ? "default" : makeId(),
+              kind: "audioinput",
+              label: "",
+              groupId: groupA,
+              toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; },
+            });
+          }
+          for (let i = 0; i < (counts.audiooutput || 0); i++) {
+            fakeList.push({
+              deviceId: i === 0 ? "default" : makeId(),
+              kind: "audiooutput",
+              label: "",
+              groupId: groupA,
+              toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; },
+            });
+          }
+          for (let i = 0; i < (counts.videoinput || 0); i++) {
+            fakeList.push({
+              deviceId: makeId(),
+              kind: "videoinput",
+              label: "",
+              groupId: groupV,
+              toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; },
+            });
+          }
+        }
+        const wrappedEnum = function enumerateDevices() {
+          return Promise.resolve(fakeList.map((d) => Object.assign({}, d)));
+        };
+        markNative(wrappedEnum, "enumerateDevices");
+        Object.defineProperty(navigator.mediaDevices, "enumerateDevices", {
+          value: wrappedEnum,
+          writable: true,
+          configurable: true,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // 10. SpeechSynthesis voices aligned with emulated OS
+  if (CFG.speechVoicesPolicy !== "off") {
+    try {
+      if (typeof window.speechSynthesis !== "undefined" && typeof window.speechSynthesis.getVoices === "function") {
+        const osVoices =
+          CFG.osFamily === "windows"
+            ? [
+                { name: "Microsoft David - English (United States)", lang: "en-US", default: true, localService: true },
+                { name: "Microsoft Zira - English (United States)", lang: "en-US", default: false, localService: true },
+                { name: "Microsoft Mark - English (United States)", lang: "en-US", default: false, localService: true },
+              ]
+            : [
+                { name: "Samantha", lang: "en-US", default: true, localService: true },
+                { name: "Alex", lang: "en-US", default: false, localService: true },
+                { name: "Victoria", lang: "en-US", default: false, localService: true },
+                { name: "Karen", lang: "en-AU", default: false, localService: true },
+              ];
+        const voiceObjects = osVoices.map((v) =>
+          Object.freeze({
+            default: v.default,
+            lang: v.lang,
+            localService: v.localService,
+            name: v.name,
+            voiceURI: v.name,
+          })
+        );
+        const wrappedGetVoices = function getVoices() {
+          return voiceObjects.slice();
+        };
+        markNative(wrappedGetVoices, "getVoices");
+        Object.defineProperty(window.speechSynthesis, "getVoices", {
+          value: wrappedGetVoices,
+          writable: true,
+          configurable: true,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // 11. Geolocation hard-block when mode === "block"
+  if (CFG.geolocationMode === "block") {
+    try {
+      if (navigator.geolocation) {
+        const denyGeo = function (_ok, err) {
+          if (typeof err === "function") {
+            err({ code: 1, message: "User denied Geolocation", PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+          }
+        };
+        markNative(denyGeo, "getCurrentPosition");
+        Object.defineProperty(navigator.geolocation, "getCurrentPosition", { value: denyGeo, configurable: true });
+        Object.defineProperty(navigator.geolocation, "watchPosition", {
+          value: markNative(function (_ok, err) { denyGeo(_ok, err); return 0; }, "watchPosition"),
+          configurable: true,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // 12. Port scan protection: block loopback / local host probes from page scripts
+  if (CFG.portScanProtection) {
+    try {
+      const allowPorts = new Set(CFG.portScanAllowlist || []);
+      const isBlockedLocalUrl = (raw) => {
+        try {
+          const parsed = new URL(String(raw), window.location && window.location.href ? window.location.href : "https://example.com");
+          const host = (parsed.hostname || "").toLowerCase();
+          const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host === "[::1]";
+          if (!isLoopback) return false;
+          const pageHost = (window.location && window.location.hostname || "").toLowerCase();
+          if (pageHost === host) return false;
+          const port = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80);
+          return !allowPorts.has(port);
+        } catch (_) {
+          return false;
+        }
+      };
+
+      if (typeof window.fetch === "function") {
+        const origFetch = window.fetch;
+        const wrappedFetch = function fetch(input, init) {
+          const target = typeof input === "string" ? input : (input && input.url);
+          if (target && isBlockedLocalUrl(target)) {
+            return Promise.reject(new TypeError("Failed to fetch"));
+          }
+          return origFetch.call(this, input, init);
+        };
+        markNative(wrappedFetch, "fetch");
+        window.fetch = wrappedFetch;
+      }
+
+      if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype.open) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const wrappedOpen = function open(method, url, ...rest) {
+          if (url && isBlockedLocalUrl(url)) {
+            throw new DOMException("NetworkError: Blocked by port scan protection", "SecurityError");
+          }
+          return origOpen.call(this, method, url, ...rest);
+        };
+        markNative(wrappedOpen, "open");
+        XMLHttpRequest.prototype.open = wrappedOpen;
+      }
+
+      if (typeof WebSocket === "function") {
+        const OrigWS = WebSocket;
+        const WrappedWS = function WebSocket(url, protocols) {
+          if (url && isBlockedLocalUrl(url)) {
+            throw new DOMException("SecurityError: Blocked by port scan protection", "SecurityError");
+          }
+          return protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+        };
+        WrappedWS.prototype = OrigWS.prototype;
+        WrappedWS.CONNECTING = OrigWS.CONNECTING;
+        WrappedWS.OPEN = OrigWS.OPEN;
+        WrappedWS.CLOSING = OrigWS.CLOSING;
+        WrappedWS.CLOSED = OrigWS.CLOSED;
+        markNative(WrappedWS, "WebSocket");
+        window.WebSocket = WrappedWS;
+      }
+    } catch (_) {}
+  }
 })();
 `;
 }
@@ -655,7 +1028,9 @@ function configureSessionIdentity(ses, identity) {
  * and deterministic main-world fingerprint injection BEFORE first external loadURL.
  */
 async function attachFingerprintToWebContents(webContents, identity) {
-  webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+  const rtcHandling =
+    identity.webrtcPolicy === "real" ? "default_public_interface_only" : "disable_non_proxied_udp";
+  webContents.setWebRTCIPHandlingPolicy(rtcHandling);
   webContents.setUserAgent(identity.userAgent);
 
   // A brand-new WebContentsView has no active RenderFrameHost until its first document
@@ -693,6 +1068,18 @@ async function attachFingerprintToWebContents(webContents, identity) {
 
   const source = buildFingerprintInjectionScript(identity);
   await dbg.sendCommand("Page.addScriptToEvaluateOnNewDocument", { source });
+
+  if (
+    identity.geolocation &&
+    identity.geolocationMode !== "block" &&
+    identity.geolocationMode !== "prompt"
+  ) {
+    await dbg.sendCommand("Emulation.setGeolocationOverride", {
+      latitude: identity.geolocation.latitude,
+      longitude: identity.geolocation.longitude,
+      accuracy: identity.geolocation.accuracy || 35,
+    });
+  }
 }
 
 module.exports = {

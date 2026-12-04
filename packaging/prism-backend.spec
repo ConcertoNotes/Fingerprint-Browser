@@ -11,6 +11,8 @@
 
 import os
 import sys
+import sysconfig
+from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 
@@ -31,7 +33,23 @@ datas = []
 webui_dir = os.path.join(ROOT, "src", "camoufox_pm", "webui")
 if os.path.isdir(webui_dir):
     datas.append((webui_dir, "camoufox_pm/webui"))
-datas += copy_metadata("camoufox-profile-manager")
+
+module_paths = [os.path.join(ROOT, "src")]
+if os.name == "posix" and Path(sys.base_prefix).is_relative_to(Path.home()):
+    # A user-installed CPython records its private install directory in the
+    # stdlib ABI table. Keep the original values relative to the frozen runtime.
+    name = sysconfig._get_sysconfigdata_name()
+    module_dir = Path(ROOT) / "build" / "frozen-stdlib"
+    module_dir.mkdir(parents=True, exist_ok=True)
+    lines = ["import sys", "", "build_time_vars = {"]
+    for key, value in import_module(name).build_time_vars.items():
+        expression = repr(value)
+        if isinstance(value, str) and sys.base_prefix in value:
+            expression = " + sys.base_prefix + ".join(repr(part) for part in value.split(sys.base_prefix))
+        lines.append(f"    {key!r}: {expression},")
+    lines.append("}")
+    (module_dir / f"{name}.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    module_paths.insert(0, str(module_dir))
 
 binaries = []
 hiddenimports = collect_submodules("uvicorn")
@@ -41,6 +59,7 @@ hiddenimports += [
     "camoufox_pm.core.bundled_runtime",
     "camoufox_pm.core.geoip",
     "camoufox_pm.core.isolated_terminal",
+    "camoufox_pm.core.kernels",
     "maxminddb",
     "zstandard",
 ]
@@ -73,7 +92,7 @@ excludes = [
 
 a = Analysis(
     [os.path.join(ROOT, "src", "camoufox_pm", "sidecar.py")],
-    pathex=[os.path.join(ROOT, "src")],
+    pathex=module_paths,
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -81,6 +100,15 @@ a = Analysis(
     runtime_hooks=[str(version_hook)],
     noarchive=False,
 )
+
+# Analysis collects the entire editable installation record for the call to
+# importlib.metadata.version(). Keep only the runtime metadata and the license.
+metadata_dir, metadata_dest = copy_metadata("camoufox-profile-manager")[0]
+a.datas = [entry for entry in a.datas if Path(entry[0]).parts[0] != metadata_dest]
+a.datas.extend([
+    (os.path.join(metadata_dest, "METADATA"), os.path.join(metadata_dir, "METADATA"), "DATA"),
+    (os.path.join(metadata_dest, "licenses", "LICENSE"), os.path.join(ROOT, "LICENSE"), "DATA"),
+])
 
 pyz = PYZ(a.pure)
 exe = EXE(

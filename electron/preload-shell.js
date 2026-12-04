@@ -69,6 +69,10 @@ const prismDesktop = Object.freeze({
     return ipcRenderer.invoke("prism:toggle-devtools", profileId, tabId);
   },
 
+  inspectFingerprint(profileId, tabId) {
+    return ipcRenderer.invoke("prism:inspect-fingerprint", profileId, tabId);
+  },
+
   exportCookies(profileId) {
     return ipcRenderer.invoke("prism:export-cookies", profileId);
   },

@@ -56,15 +56,20 @@ class BrowserSession:
         process_id: int | None = None,
         network: Any = None,
         session_payload: dict[str, Any] | None = None,
+        external_process: Any = None,
     ):
         self.profile_id = profile_id
-        self.process_id = process_id
+        self.process_id = process_id or (
+            getattr(external_process, "pid", None) if external_process is not None else None
+        )
         self.started_at = datetime.now()
         self.on_exit: ExitHandler | None = None
         self.on_stopped: ExitHandler | None = None
         self._terminated = False
         self.network = network
         self.session_payload = session_payload
+        self.external_process = external_process
+        self._watch_task: asyncio.Task[None] | None = None
         self._termination_task: asyncio.Task[None] | None = None
 
     async def terminate(self) -> None:
@@ -75,6 +80,17 @@ class BrowserSession:
 
     async def _terminate(self) -> None:
         logger.info(f"Releasing browser session for profile {self.profile_id}")
+        watch = self._watch_task
+        self._watch_task = None
+        if watch is not None and not watch.done() and watch is not asyncio.current_task():
+            watch.cancel()
+        if self.external_process is not None:
+            try:
+                await self.external_process.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"Error stopping external browser process for {self.profile_id}: {exc}"
+                )
         if self.network is not None:
             try:
                 await self.network.close()
@@ -84,10 +100,15 @@ class BrowserSession:
 
     def info(self) -> dict[str, Any]:
         """Return a serializable summary of this session."""
+        kernel = (self.session_payload or {}).get("kernel") or {}
         return {
             "profile_id": self.profile_id,
             "process_id": self.process_id,
             "started_at": self.started_at.isoformat(),
+            "launch_mode": (self.session_payload or {}).get("launch_mode", "embedded"),
+            "kernel_id": kernel.get("id"),
+            "kernel_family": kernel.get("family"),
+            "kernel_brand": kernel.get("brand"),
         }
 
 
@@ -169,8 +190,9 @@ class BrowserSessionManager:
         session_payload: dict[str, Any] | None = None,
         on_exit: ExitHandler | None = None,
         process_id: int | None = None,
+        external_process: Any = None,
     ) -> BrowserSession:
-        """Register an active Electron-managed session and start network tracking."""
+        """Register an active Electron or external-kernel session and start network tracking."""
         existing = self.active_sessions.get(profile_id)
         if existing is not None:
             return existing
@@ -179,14 +201,33 @@ class BrowserSessionManager:
             process_id=process_id,
             network=network,
             session_payload=session_payload,
+            external_process=external_process,
         )
         session.on_exit = on_exit
         session.on_stopped = self.on_stopped
         self.active_sessions[profile_id] = session
         if network is not None:
             network.mark_running()
+        if external_process is not None:
+            session._watch_task = asyncio.create_task(
+                self._watch_external_process(profile_id, session, external_process),
+                name=f"external-kernel-watch-{profile_id}",
+            )
         logger.info(f"Registered active session for profile {profile_id}")
         return session
+
+    async def _watch_external_process(
+        self, profile_id: str, session: BrowserSession, external_process: Any
+    ) -> None:
+        try:
+            await external_process.wait()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"External kernel watcher stopped for {profile_id}: {exc}")
+        if self.active_sessions.get(profile_id) is session and not session._terminated:
+            logger.info(f"External kernel exited for profile {profile_id}; releasing session")
+            await self._close_session(profile_id, release_lease=True, notify=True)
 
     async def launch(
         self,
@@ -194,6 +235,7 @@ class BrowserSessionManager:
         launch_options: dict[str, Any],
         on_exit: ExitHandler | None = None,
         network: Any = None,
+        external_process: Any = None,
     ) -> BrowserSession:
         """Register a managed session (compatibility wrapper for callers expecting ``launch``)."""
         return self.register_session(
@@ -201,6 +243,7 @@ class BrowserSessionManager:
             network=network,
             session_payload=launch_options,
             on_exit=on_exit,
+            external_process=external_process,
         )
 
     async def _close_session(

@@ -27,7 +27,25 @@ export interface ProfileWorkspaceState {
   exitCountry: string | null
   exitCity: string | null
   proxyPort: number | null
+  launchMode?: 'embedded' | 'external'
+  os?: string | null
+  kernelFamily?: 'chromium' | 'firefox' | null
+  kernelBrand?: 'chrome' | 'edge' | 'firefox' | 'camoufox' | null
+  kernelVersion?: number | null
   tabs: TabState[]
+}
+
+export interface RuntimeFingerprintInspection {
+  checkedAt: string
+  chromiumVersion: string
+  debuggerAttached: boolean
+  checks: Array<{
+    key: string
+    label: string
+    expected: string | null
+    observed: string | null
+    status: 'match' | 'mismatch' | 'unavailable'
+  }>
 }
 
 export interface DesktopCookieItem {
@@ -44,7 +62,23 @@ export interface DesktopCookieItem {
 }
 
 export type OpenProfileResult =
-  | { ok: true; workspace: ProfileWorkspaceState }
+  | { ok: true; external?: false; workspace: ProfileWorkspaceState }
+  | {
+      ok: true
+      external: true
+      launchMode: 'external'
+      processId?: number | null
+      kernel?: {
+        id?: string
+        name?: string
+        family?: string
+        brand?: string
+        version?: string
+      } | null
+      exitIp?: string | null
+      exitCountry?: string | null
+      exitCity?: string | null
+    }
   | { ok: false; status?: number; code?: string; message?: string; details?: unknown }
 
 export interface PrismDesktopBridge {
@@ -68,6 +102,7 @@ export interface PrismDesktopBridge {
   reload(profileId: string, tabId: string): Promise<void>
   stop(profileId: string, tabId: string): Promise<void>
   toggleDevTools(profileId: string, tabId: string): Promise<{ open: boolean }>
+  inspectFingerprint(profileId: string, tabId: string): Promise<RuntimeFingerprintInspection>
   exportCookies(profileId: string): Promise<DesktopCookieItem[]>
   importCookies(
     profileId: string,

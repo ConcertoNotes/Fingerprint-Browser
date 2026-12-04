@@ -3,6 +3,7 @@ productName: 棱镜浏览器
 copyright: Copyright © 2026 Prism Browser
 asar: true
 compression: maximum
+afterPack: ./scripts/seal-macos-app.cjs
 
 directories:
   output: ../dist
@@ -13,6 +14,7 @@ files:
   - "sidecar.js"
   - "workspace-manager.js"
   - "fingerprint-cdp.js"
+  - "runtime-inspection.js"
   - "omnibox.js"
   - "error-page.js"
   - "cookies.js"
@@ -30,15 +32,19 @@ extraResources:
   - from: "../.cache/bundle-runtime/${platform}-${arch}"
     to: "runtime"
     filter:
-      - "**/*"
+      - "manifest.json"
+      - "bin/mihomo.zst"
+      - "bin/mihomo.exe.zst"
+      - "geoip/geoip.mmdb.zst"
   - from: "../build/distribution"
     to: "distribution"
     filter:
-      - "**/*"
+      - "distribution.json"
 
 mac:
   category: public.app-category.productivity
   icon: ../packaging/prism-browser.icns
+  # afterPack signs local builds with a pinned certificate; keep builder from re-signing.
   identity: null
   target:
     - dmg

@@ -566,7 +566,16 @@ class UpdateManager {
       if (fs.existsSync(this.localSourceFile)) {
         const parsed = JSON.parse(fs.readFileSync(this.localSourceFile, "utf8"));
         if (parsed && typeof parsed.dist_dir === "string" && parsed.dist_dir.trim()) {
-          return path.resolve(parsed.dist_dir.trim());
+          const directory = path.resolve(parsed.dist_dir.trim());
+          // Old build markers pointed at Desktop/dist. Do not probe that path:
+          // even existsSync can raise a macOS privacy prompt during startup.
+          // The build now publishes copies below userData/local-builds.
+          const relative = path.relative(path.resolve(this.userDataDir, "local-builds"), directory);
+          if (this.app.isPackaged && this.platform === "darwin" &&
+              (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`))) {
+            return null;
+          }
+          return directory;
         }
       }
     } catch {

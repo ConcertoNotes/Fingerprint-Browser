@@ -12,7 +12,9 @@ from ..network_binding import NetworkBindings
 from ..profile_operations import profile_data_path
 from .chrome_presets import (
     DEFAULT_CHROME_MAJOR,
+    DEFAULT_FIREFOX_MAJOR,
     browser_major,
+    normalize_kernel_choice,
     pin_cores,
     pin_gpu,
     pin_screen,
@@ -166,8 +168,24 @@ async def audit_profile(manager: Any, profile_id: str) -> dict[str, Any]:
         )
 
     # 3. browser_version
-    pinned_major = browser_major(pin)
-    target_major = policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR
+    family, brand = normalize_kernel_choice(iso.kernel_family, iso.kernel_brand)
+    pinned_major = iso.kernel_version or browser_major(pin)
+    brand_label = {
+        "chrome": "Chrome",
+        "edge": "Edge",
+        "camoufox": "Camoufox",
+        "firefox": "Firefox",
+    }[brand]
+    target_major = (
+        (policy.recommended_camoufox_major or DEFAULT_FIREFOX_MAJOR)
+        if family == "firefox"
+        else (policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR)
+    )
+    min_major = (
+        policy.preset_filters.min_firefox_major
+        if family == "firefox"
+        else policy.preset_filters.min_chrome_major
+    )
     if pinned_major is None:
         checks.append(
             _check(
@@ -175,18 +193,29 @@ async def audit_profile(manager: Any, profile_id: str) -> dict[str, Any]:
                 "Browser Kernel Version Alignment",
                 "warn",
                 "Cannot read browser major version from User-Agent",
-                "Refresh browser version to align with the embedded Chromium engine baseline.",
+                "Refresh browser version to align with the configured browser kernel baseline.",
                 action="refresh_browser",
             )
         )
-    elif pinned_major < target_major:
+    elif iso.kernel_version is None and pinned_major < target_major:
         checks.append(
             _check(
                 "browser_version",
                 "Browser Kernel Version Alignment",
                 "warn",
-                f"Pinned Chrome {pinned_major} trails embedded engine baseline {target_major}",
+                f"Pinned {brand_label} {pinned_major} trails kernel baseline {target_major}",
                 "Refresh browser version to update User-Agent & Client Hints while keeping pinned hardware.",
+                action="refresh_browser",
+            )
+        )
+    elif pinned_major < min_major:
+        checks.append(
+            _check(
+                "browser_version",
+                "Browser Kernel Version Alignment",
+                "warn",
+                f"Selected {brand_label} {pinned_major} is below recommended minimum {min_major}",
+                "Consider switching to a newer kernel version for optimal anti-detection compatibility.",
                 action="refresh_browser",
             )
         )
@@ -196,8 +225,8 @@ async def audit_profile(manager: Any, profile_id: str) -> dict[str, Any]:
                 "browser_version",
                 "Browser Kernel Version Alignment",
                 "pass",
-                f"Chrome {pinned_major} aligned with embedded engine",
-                "User-Agent and Client Hints major version match the built-in isolation engine.",
+                f"{brand_label} {pinned_major} ({family}) aligned with kernel engine",
+                "User-Agent and Client Hints major version match the configured browser kernel.",
             )
         )
 
@@ -257,7 +286,11 @@ async def audit_profile(manager: Any, profile_id: str) -> dict[str, Any]:
                 "Dedicated Proxy Node Binding",
                 "fail",
                 "No network node bound to this browser",
-                "Bind an exclusive airport or static IP node on the World Map before launching.",
+                (
+                    "The browser uses the manual proxy saved in this profile."
+                    if profile.proxy
+                    else "The browser follows this computer's system proxy and network routes."
+                ),
                 action="bind_node",
             )
         )
@@ -401,8 +434,11 @@ async def audit_profile(manager: Any, profile_id: str) -> dict[str, Any]:
                 "DNS / QUIC / IPv6 / WebRTC Leak Protection",
                 "pass",
                 f"Strict anti-leak active ({iso.webrtc_policy} · {tz_desc} · {lang_desc})",
-                "QUIC disabled, AsyncDns/DoH disabled, remote proxy DNS enforced via host-resolver-rules, "
-                "ECH/OCSP/IPv6 bypasses blocked, and battery API stripped.",
+                (
+                    "Web requests send destination hostnames to the configured proxy."
+                    if binding is not None or profile.proxy is not None
+                    else "DNS resolution follows the route selected by the system for each site."
+                ),
             )
         )
 

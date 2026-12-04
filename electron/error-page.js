@@ -13,7 +13,7 @@ function escapeJsString(value) {
   return JSON.stringify(String(value ?? "")).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 }
 
-function describeErrorHint(errorCode, errorDescription) {
+function describeErrorHint(errorCode, errorDescription, directConnection) {
   const desc = String(errorDescription || "").toUpperCase();
   if (
     desc.includes("PROXY") ||
@@ -21,18 +21,25 @@ function describeErrorHint(errorCode, errorDescription) {
     errorCode === -130 ||
     errorCode === -111
   ) {
-    return "独立代理路由通道暂时无法连接到目标站点，请检查当前环境绑定的节点状态或稍后重试。";
+    return directConnection
+      ? "系统代理连接失败，请检查代理软件和系统的自动代理配置（PAC）。"
+      : "独立代理路由通道暂时无法连接到目标站点，请检查当前环境绑定的节点状态或稍后重试。";
   }
   if (desc.includes("NAME_NOT_RESOLVED") || errorCode === -105) {
-    return "远程域名解析未返回结果。为防止本地 DNS 泄露，当前隔离环境仅允许通过独立代理通道解析域名。";
+    return directConnection
+      ? "当前网络无法解析该域名，请确认网址并检查 DNS 和系统代理设置。"
+      : "代理未能解析该域名，请确认网址和代理节点的 DNS 设置。";
+  }
+  if (directConnection && (errorCode === -100 || desc === "ERR_CONNECTION_CLOSED")) {
+    return "连接已关闭。请用系统浏览器打开同一网址，并检查代理或 VPN 的分流规则。";
   }
   if (desc.includes("TIMED_OUT") || errorCode === -118 || errorCode === -7) {
-    return "连接目标站点超时，当前节点网络延迟较高或目标站点暂不可达。";
+    return "连接目标站点超时，请检查当前网络连接或稍后重试。";
   }
   if (desc.includes("CERT") || desc.includes("SSL")) {
     return "目标站点的安全证书校验未通过，为保护当前环境安全已阻止继续加载。";
   }
-  return "当前隔离环境未能完成页面加载，请确认代理节点连通性后点击重新加载。";
+  return "页面加载失败，请检查当前网络连接后重新加载。";
 }
 
 function buildPrismSvg(size = 44) {
@@ -88,10 +95,10 @@ function buildPrismSvg(size = 44) {
  * Build a clean white-label Prism Browser HTML error page.
  * Zero upstream/engine branding. Safe against HTML/JS injection.
  */
-function buildErrorPageHtml({ errorCode = -2, errorDescription = "ERR_FAILED", validatedUrl = "" }) {
+function buildErrorPageHtml({ errorCode = -2, errorDescription = "ERR_FAILED", validatedUrl = "", directConnection = false }) {
   const safeUrl = escapeHtml(validatedUrl || "目标页面");
   const safeCode = escapeHtml(errorDescription || `ERR_${errorCode}`);
-  const hint = escapeHtml(describeErrorHint(errorCode, errorDescription));
+  const hint = escapeHtml(describeErrorHint(errorCode, errorDescription, directConnection));
   const retryTargetJs = escapeJsString(validatedUrl || "https://www.google.com/");
 
   return `<!DOCTYPE html>

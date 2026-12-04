@@ -74,6 +74,30 @@ test("Chrome UA and Client Hints synthesis strips Electron/Prism tokens and alig
   assert.equal(fullChrome.version, "135.0.7049.115");
 });
 
+test("saved version overrides never change the actual engine version reported to pages", () => {
+  const realVersion = "134.0.6998.205";
+  for (const requested of [null, 132, 136, 999, "136", "invalid"]) {
+    const iso = makeSampleIsolation({ kernel_version: requested });
+    const identity = buildChromeIdentity(iso, realVersion);
+    assert.equal(identity.chromeMajor, 134);
+    assert.match(identity.userAgent, /Chrome\/134\.0\.0\.0/);
+    assert.equal(identity.userAgentMetadata.fullVersion, realVersion);
+    for (const brand of identity.userAgentMetadata.brands.filter(b => b.brand === "Chromium" || b.brand === "Google Chrome")) {
+      assert.equal(brand.version, "134");
+    }
+    for (const brand of identity.userAgentMetadata.fullVersionList.filter(b => b.brand === "Chromium" || b.brand === "Google Chrome")) {
+      assert.equal(brand.version, realVersion);
+    }
+    assert.equal(iso.kernel_version, requested, "Do not mutate persisted profile settings");
+  }
+});
+
+test("missing or invalid runtime versions fail rather than inventing a Chrome version", () => {
+  for (const runtimeVersion of [null, "", "unknown", "136", "136.0", "136.0.0.0 trailing"]) {
+    assert.throws(() => buildChromeIdentity(makeSampleIsolation(), runtimeVersion), /真实版本/);
+  }
+});
+
 test("OS platform mapping distinguishes navigator.platform from Sec-CH-UA-Platform across Windows/Linux", () => {
   const winId = buildChromeIdentity(
     { os: "windows", pinned_fingerprint: { platform: "Win32" } },
@@ -335,4 +359,60 @@ test("attachFingerprintToWebContents sends all required CDP 1.3 emulation comman
   assert.equal(commands[3].params.userAgentMetadata.platform, "macOS");
   assert.equal(commands[4].params.hardwareConcurrency, 10);
   assert.ok(commands[5].params.source.includes("UNMASKED_VENDOR_WEBGL"));
+});
+
+test("Edge kernel brand, explicit kernel version, geolocation override, DNT, ClientRects, MediaDevices, SpeechVoices, and PortScan guard", async () => {
+  const iso = makeSampleIsolation({
+    os: "windows",
+    kernel_brand: "edge",
+    kernel_version: 132,
+    do_not_track: "on",
+    media_devices_policy: "spoof",
+    speech_voices_policy: "os_preset",
+    port_scan_protection: true,
+    port_scan_allowlist: [3000],
+    geolocation_mode: "custom",
+    geolocation: { latitude: 35.6762, longitude: 139.6503, accuracy: 25 },
+  });
+  iso.pinned_fingerprint = {
+    ...iso.pinned_fingerprint,
+    platform: "Win32",
+    platform_version: "15.0.0",
+    architecture: "x86",
+    user_agent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0",
+    media_devices: { audioinput: 1, audiooutput: 2, videoinput: 1 },
+  };
+
+  const identity = buildChromeIdentity(iso, "135.0.7049.115");
+  assert.equal(identity.chromeMajor, 135);
+  assert.equal(identity.kernelBrand, "edge");
+  assert.ok(identity.userAgent.includes("Edg/135.0.0.0"), identity.userAgent);
+  assert.equal(identity.userAgentMetadata.brands[0].brand, "Microsoft Edge");
+  assert.equal(identity.userAgentMetadata.brands[0].version, "135");
+
+  const commands = [];
+  const mockWc = {
+    setWebRTCIPHandlingPolicy() {},
+    setUserAgent() {},
+    debugger: {
+      isAttached() {
+        return true;
+      },
+      attach() {},
+      async sendCommand(method, params) {
+        commands.push({ method, params });
+        return {};
+      },
+    },
+  };
+  await attachFingerprintToWebContents(mockWc, identity);
+  const geoCmd = commands.find((c) => c.method === "Emulation.setGeolocationOverride");
+  assert.ok(geoCmd);
+  assert.equal(geoCmd.params.latitude, 35.6762);
+  assert.equal(geoCmd.params.longitude, 139.6503);
+
+  const script = buildFingerprintInjectionScript(identity);
+  const sandbox = createBrowserSandbox(script);
+  assert.equal(sandbox.navigator.doNotTrack, "1");
 });

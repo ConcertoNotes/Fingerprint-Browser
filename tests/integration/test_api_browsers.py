@@ -4,6 +4,8 @@ No browser is started: a stand-in session is registered so the endpoints that
 report and close them can be checked without launching Electron.
 """
 
+from pathlib import Path
+
 import pytest
 
 from camoufox_pm.api.dependencies import get_profile_manager
@@ -98,6 +100,40 @@ async def test_a_clone_is_created_as_a_new_profile(client):
     assert cloned.json()["name"] == "copy"
     assert cloned.json()["id"] != created["id"]
     assert (await client.get(f"/api/profiles/{created['id']}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_cloning_a_used_chrome_profile_ignores_stale_runtime_links(client):
+    created = (await client.post("/api/profiles", json={"name": "used Chrome"})).json()
+    manager = get_profile_manager()
+    source = await manager.get_profile(created["id"])
+    source_dir = Path(source.get_storage_path(str(manager.profiles_dir)))
+    chrome = source_dir / "chromium-external"
+    (chrome / "Default" / "Network").mkdir(parents=True)
+    (chrome / "Default" / "Network" / "Cookies").write_bytes(b"saved cookies")
+    for name, target in (
+        ("SingletonLock", "host-12345"),
+        ("SingletonSocket", "missing-socket"),
+        ("SingletonCookie", "12345"),
+        ("RunningChromeVersion", "158.0.8127.91:1"),
+    ):
+        try:
+            (chrome / name).symlink_to(target)
+        except OSError:
+            pytest.skip("Creating symlinks requires platform privileges")
+
+    response = await client.post(
+        f"/api/profiles/{created['id']}/clone", json={"new_name": "Chrome copy"}
+    )
+
+    assert response.status_code == 201
+    clone = await manager.get_profile(response.json()["id"])
+    clone_dir = Path(clone.get_storage_path(str(manager.profiles_dir)))
+    assert (
+        clone_dir / "chromium-external" / "Default" / "Network" / "Cookies"
+    ).read_bytes() == b"saved cookies"
+    assert not any(path.is_symlink() for path in clone_dir.rglob("*"))
+    assert (chrome / "SingletonLock").is_symlink()
 
 
 @pytest.mark.asyncio

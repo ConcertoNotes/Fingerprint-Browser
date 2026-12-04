@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { normalizeOmniboxInput } = require("./omnibox");
 const { buildErrorPageDataUrl, buildNewTabDataUrl } = require("./error-page");
+const { inspectRuntimeFingerprint } = require("./runtime-inspection");
 const {
   buildChromeIdentity,
   configureSessionIdentity,
@@ -146,6 +147,11 @@ class WorkspaceManager {
       exitCountry: ws.exitCountry,
       exitCity: ws.exitCity,
       proxyPort: ws.proxyPort,
+      launchMode: "embedded",
+      os: ws.identity ? ws.identity.osFamily : (ws.isolation && ws.isolation.os) || null,
+      kernelFamily: (ws.kernel && ws.kernel.family) || "chromium",
+      kernelBrand: (ws.identity && ws.identity.kernelBrand) || (ws.kernel && ws.kernel.brand) || "chrome",
+      kernelVersion: (ws.identity && ws.identity.chromeMajor) || (ws.kernel && ws.kernel.version) || null,
       tabs: Array.from(ws.tabs.values()).map((tab) => this.serializeTab(tab)),
     };
   }
@@ -261,43 +267,83 @@ class WorkspaceManager {
     }
 
     const data = prepared.data || {};
-    const partition = partitionNameForProfile(profileId);
-    const ses = this.sessionModule.fromPartition(partition);
-    const proxy = data.proxy && typeof data.proxy === "object" ? data.proxy : null;
-
-    if (proxy && proxy.port) {
-      await ses.setProxy({
-        proxyRules: `http://127.0.0.1:${Number(proxy.port)}`,
-        proxyBypassRules: "<-loopback>",
-      });
-    } else {
-      await ses.setProxy({ mode: "direct" });
+    if (data.launch_mode === "external") {
+      return {
+        ok: true,
+        external: true,
+        launchMode: "external",
+        processId: data.process_id ?? null,
+        kernel: data.kernel ?? null,
+        exitIp: data.exit_ip ?? null,
+        exitCountry: data.exit_country ?? null,
+        exitCity: data.exit_city ?? null,
+      };
     }
 
-    const isolation = data.isolation && typeof data.isolation === "object" ? data.isolation : {};
-    const identity = buildChromeIdentity(isolation, this.chromiumVersion);
-    configureSessionIdentity(ses, identity);
-
-    const workspace = {
-      profileId,
-      partition,
-      session: ses,
-      proxy,
-      exitIp: data.exit_ip ?? null,
-      exitCountry: data.exit_country ?? null,
-      exitCity: data.exit_city ?? null,
-      proxyPort: proxy && proxy.port ? Number(proxy.port) : null,
-      isolation,
-      identity,
-      activeTabId: null,
-      tabs: new Map(),
-    };
-
-    this.workspaces.set(profileId, workspace);
-
+    let workspace;
     try {
-      await this._createTabInternal(workspace, opts.initialUrl);
+      const partition = partitionNameForProfile(profileId);
+      const ses = this.sessionModule.fromPartition(partition);
+      const proxy = data.proxy;
+      if (proxy === null) {
+        // Let the OS choose a route per URL, including its proxy auto-config rules.
+        await ses.setProxy({ mode: "system" });
+      } else {
+        if (!proxy || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
+          throw new Error("浏览器代理配置无效");
+        }
+        await ses.setProxy({
+          mode: "fixed_servers",
+          proxyRules: `http://127.0.0.1:${proxy.port}`,
+          proxyBypassRules: "<-loopback>",
+        });
+      }
+      // A reopened partition may have pooled sockets from its previous route.
+      await ses.closeAllConnections();
+
+      const isolation = data.isolation && typeof data.isolation === "object" ? data.isolation : {};
+      const identity = buildChromeIdentity(isolation, this.chromiumVersion);
+      configureSessionIdentity(ses, identity);
+      workspace = {
+        profileId,
+        partition,
+        session: ses,
+        proxy,
+        exitIp: data.exit_ip ?? null,
+        exitCountry: data.exit_country ?? null,
+        exitCity: data.exit_city ?? null,
+        proxyPort: proxy?.port ?? null,
+        kernel: data.kernel && typeof data.kernel === "object" ? data.kernel : null,
+        isolation,
+        identity,
+        activeTabId: null,
+        tabs: new Map(),
+      };
+      this.workspaces.set(profileId, workspace);
+
+      const startupUrls = Array.isArray(data.startup_urls)
+        ? data.startup_urls.filter((u) => typeof u === "string" && u.trim())
+        : [];
+      if (opts.initialUrl && String(opts.initialUrl).trim()) {
+        await this._createTabInternal(workspace, opts.initialUrl);
+      } else if (startupUrls.length > 0) {
+        let firstTabId = null;
+        for (const url of startupUrls.slice(0, 8)) {
+          const createdTab = await this._createTabInternal(workspace, url);
+          if (!firstTabId) {
+            firstTabId = createdTab.id;
+          }
+        }
+        if (firstTabId) {
+          workspace.activeTabId = firstTabId;
+        }
+      } else {
+        await this._createTabInternal(workspace, undefined);
+      }
     } catch (err) {
+      if (workspace) {
+        for (const tab of workspace.tabs.values()) this._destroyTabView(tab);
+      }
       this.workspaces.delete(profileId);
       await this.sidecar.releaseProfileSession(profileId).catch(() => {});
       return {
@@ -460,6 +506,7 @@ class WorkspaceManager {
         errorCode,
         errorDescription,
         validatedUrl: failed,
+        directConnection: ws.proxy === null,
       });
       wc.loadURL(errUrl).catch(() => {});
       this.emitWorkspacesChanged();
@@ -878,6 +925,12 @@ class WorkspaceManager {
         this.activeProfileId &&
         this._resolveTab(this.activeProfileId, null)
     );
+  }
+
+  async inspectFingerprint(profileId, tabId) {
+    const resolved = this._resolveTab(profileId, tabId);
+    if (!resolved) throw new Error("This browser tab is no longer open.");
+    return inspectRuntimeFingerprint(resolved.wc, resolved.ws.identity);
   }
 
   toggleDevTools(profileId, tabId) {

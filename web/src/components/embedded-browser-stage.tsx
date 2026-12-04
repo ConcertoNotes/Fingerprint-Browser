@@ -8,6 +8,7 @@ import {
   Code2,
   Cookie,
   Copy,
+  Fingerprint,
   Globe,
   LayoutGrid,
   LoaderCircle,
@@ -23,9 +24,18 @@ import {
 import { CookieTransfer } from '@/components/cookie-transfer'
 import { useI18n } from '@/components/i18n-provider'
 import { IsolationAuditModal } from '@/components/isolation-audit-modal'
+import { Modal } from '@/components/modal'
+import { RuntimeFingerprintCheck } from '@/components/runtime-fingerprint-inspection'
 import { useToast } from '@/components/toast'
 import { useWorkspace } from '@/components/workspace-provider'
-import { profileFingerprintHash, profilesAPI, type Profile } from '@/lib/api'
+import {
+  profileFingerprintHash,
+  profileKernelLabel,
+  profileOsLabel,
+  profilesAPI,
+  shortGpuName,
+  type Profile,
+} from '@/lib/api'
 import {
   getDesktopBridge,
   isViewportOccluded,
@@ -51,6 +61,7 @@ export function EmbeddedBrowserStage({ workspace }: { workspace: ProfileWorkspac
   const [closingWindow, setClosingWindow] = useState(false)
   const [auditOpen, setAuditOpen] = useState(false)
   const [cookiesOpen, setCookiesOpen] = useState(false)
+  const [fpInspectorOpen, setFpInspectorOpen] = useState(false)
   const [brokenFavicons, setBrokenFavicons] = useState<Set<string>>(() => new Set())
 
   const [editingUrl, setEditingUrl] = useState(false)
@@ -135,6 +146,20 @@ export function EmbeddedBrowserStage({ workspace }: { workspace: ProfileWorkspac
   }, [occluded, syncBounds, workspace.profileId])
 
   const fpHash = profile ? profileFingerprintHash(profile) : null
+  const kernelLabel = workspace.kernelVersion && workspace.launchMode !== 'external'
+    ? `Chromium ${workspace.kernelVersion}`
+    : profile
+      ? profileKernelLabel(profile)
+      : workspace.kernelBrand
+        ? `${workspace.kernelBrand === 'edge' ? 'Edge' : 'Chrome'}${workspace.kernelVersion ? ` ${workspace.kernelVersion}` : ''}`
+        : null
+  const osLabel = profile
+    ? profileOsLabel(profile)
+    : workspace.os === 'windows'
+      ? 'Windows'
+      : workspace.os === 'macos'
+        ? 'macOS'
+        : null
   const exitIp = workspace.exitIp ?? null
   const displayIp = maskIp(exitIp, maskIps)
   const displayUrl = editingUrl ? draftUrl : (activeTab?.url ?? '')
@@ -281,17 +306,31 @@ export function EmbeddedBrowserStage({ workspace }: { workspace: ProfileWorkspac
             </button>
           ) : (
             <span className="shrink-0 rounded-md bg-raised/70 px-1.5 py-0.2 text-[10.5px] text-ink-faint">
-              {t('Direct connection')}
+              {workspace.proxyPort ? t('Proxy') : t('Direct connection')}
             </span>
           )}
 
+          {(kernelLabel || osLabel) && (
+            <button
+              type="button"
+              onClick={() => { if (profile) setFpInspectorOpen(true) }}
+              className="hidden shrink-0 cursor-pointer items-center gap-1 rounded bg-signal-shade/70 px-1.5 py-0.2 font-mono text-[10px] font-medium text-signal transition-colors hover:bg-signal-shade xl:inline-flex"
+              title={t('View active kernel & fingerprint details')}
+            >
+              <Fingerprint size={10} aria-hidden="true" />
+              <span>{[kernelLabel, osLabel].filter(Boolean).join(' · ')}</span>
+            </button>
+          )}
+
           {fpHash && (
-            <span
-              className="hidden shrink-0 rounded bg-canvas/80 px-1 py-0.2 font-mono text-[10px] font-medium text-ink-faint ring-1 ring-line 2xl:inline-block"
+            <button
+              type="button"
+              onClick={() => { if (profile) setFpInspectorOpen(true) }}
+              className="hidden shrink-0 cursor-pointer rounded bg-canvas/80 px-1 py-0.2 font-mono text-[10px] font-medium text-ink-faint ring-1 ring-line transition-colors hover:text-ink 2xl:inline-block"
               title={t('Hardware fingerprint identity')}
             >
               {fpHash}
-            </span>
+            </button>
           )}
         </div>
 
@@ -579,6 +618,90 @@ export function EmbeddedBrowserStage({ workspace }: { workspace: ProfileWorkspac
           onClose={() => setCookiesOpen(false)}
           onChanged={refreshProfileDirectory}
         />
+      )}
+
+      {fpInspectorOpen && profile && (
+        <Modal
+          open
+          title={t('Active fingerprint details')}
+          subtitle={[profile.name, fpHash].filter(Boolean).join(' · ')}
+          width={620}
+          onClose={() => setFpInspectorOpen(false)}
+          footer={
+            <button type="button" className="btn btn-primary" onClick={() => setFpInspectorOpen(false)}>
+              {t('Done')}
+            </button>
+          }
+        >
+          <RuntimeFingerprintCheck key={`${workspace.profileId}:${activeTab?.id}`} profileId={workspace.profileId} tabId={activeTab?.id ?? null} />
+          <h3 className="mb-2 text-[12px] font-semibold text-ink">{t('Saved profile settings')}</h3>
+          <dl className="grid grid-cols-2 gap-3 text-[12px]">
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Browser kernel')}</dt>
+              <dd className="mt-0.5 font-mono font-semibold text-signal">{profileKernelLabel(profile)}</dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Operating system platform')}</dt>
+              <dd className="mt-0.5 font-mono font-semibold text-ink">{profileOsLabel(profile)}</dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Screen & DPR')}</dt>
+              <dd className="mt-0.5 font-mono text-ink">
+                {`${profile.isolation_summary?.screen ?? '—'} · ${profile.isolation_summary?.device_pixel_ratio ?? 1}x`}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('CPU & Memory')}</dt>
+              <dd className="mt-0.5 font-mono text-ink">
+                {`${profile.isolation_summary?.hardware_concurrency ?? '—'}C / ${profile.isolation_summary?.device_memory ?? 8} GB`}
+              </dd>
+            </div>
+            <div className="col-span-2 rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Graphics (WebGL)')}</dt>
+              <dd className="mt-0.5 break-all font-mono text-[11px] text-ink">
+                {profile.isolation_summary?.gpu ?? shortGpuName(profile.fingerprint?.gpu)}
+              </dd>
+            </div>
+            <div className="col-span-2 rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{'User-Agent'}</dt>
+              <dd className="mt-0.5 break-all font-mono text-[11px] text-ink-dim">
+                {profile.isolation_summary?.user_agent ?? profile.fingerprint?.user_agent ?? '—'}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Timezone')}</dt>
+              <dd className="mt-0.5 font-mono text-ink">
+                {profile.isolation_summary?.timezone_mode === 'follow_exit'
+                  ? t('Follow exit IP')
+                  : (profile.isolation_summary?.timezone ?? 'America/Los_Angeles')}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Language')}</dt>
+              <dd className="mt-0.5 font-mono text-ink">
+                {profile.isolation_summary?.locale_mode === 'follow_exit'
+                  ? t('Follow exit IP')
+                  : (profile.isolation_summary?.languages ?? ['en-US']).join(', ')}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Device name / MAC')}</dt>
+              <dd className="mt-0.5 font-mono text-[11px] text-ink">
+                {profile.isolation_summary?.device_name ?? '—'} · {profile.isolation_summary?.mac_address ?? '—'}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-line bg-canvas/60 p-2.5">
+              <dt className="text-[10.5px] text-ink-faint">{t('Protection policies')}</dt>
+              <dd className="mt-0.5 flex flex-wrap gap-1 font-mono text-[10px] text-ok">
+                <span className="rounded bg-ok-shade px-1.5 py-0.2">{`Canvas:${profile.isolation_summary?.canvas_policy ?? 'stable'}`}</span>
+                <span className="rounded bg-ok-shade px-1.5 py-0.2">{`WebGL:${profile.isolation_summary?.webgl_policy ?? 'stable'}`}</span>
+                <span className="rounded bg-ok-shade px-1.5 py-0.2">{`Audio:${profile.isolation_summary?.audio_policy ?? 'stable'}`}</span>
+                <span className="rounded bg-ok-shade px-1.5 py-0.2">{`Rects:${profile.isolation_summary?.client_rects_policy ?? 'stable'}`}</span>
+                <span className="rounded bg-ok-shade px-1.5 py-0.2">{`WebRTC:${profile.isolation_summary?.webrtc_policy ?? 'block'}`}</span>
+              </dd>
+            </div>
+          </dl>
+        </Modal>
       )}
     </div>
   )

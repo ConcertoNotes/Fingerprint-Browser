@@ -132,12 +132,20 @@ class DevicePreset(BaseModel):
 
     id: str = Field(..., description="Preset id, '<os>:<index>' or 'cloud:<os>:<index>'")
     os: str
+    os_version: str | None = None
+    architecture: str | None = None
+    os_label: str | None = None
     source: str = "camoufox"
     screen: str | None = None
+    device_pixel_ratio: float | None = None
     hardware_concurrency: int | None = None
+    device_memory: int | None = None
     gpu: str | None = None
     vendor: str | None = None
     user_agent: str | None = None
+    kernel_family: str | None = None
+    kernel_brand: str | None = None
+    kernel_version: int | None = None
     fingerprint_hash: str | None = None
     in_use: bool = False
 

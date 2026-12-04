@@ -55,14 +55,17 @@ Every browser window is **one independent, long-lived machine**:
   - Private `0700` `user_data_dir` + isolated `.runtime/{tmp,cache,config}` per window.
   - Pre-launch `user.js` locks proxy settings (`bypass=""`), disables HTTP/3,
     disables DoH fallback (`network.trr.mode=5`), disables IPv6, and blocks telemetry.
-  - Host proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) are
-    scrubbed from child browser processes.
+  - External browsers bound to a proxy node discard host proxy variables
+    (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`).
 - **10-Point Isolation Audit & One-Click Reoptimize:** `POST /api/v1/profiles/{id}/audit`
   scores every window (0–100) across 10 checks; `POST /api/v1/profiles/{id}/reoptimize`
   upgrades anti-leak policy settings without changing pinned hardware.
 
-### 3. Map-First Dedicated Proxy Selection
+### 3. Browser Network Connection
 
+- **Direct connection (本机直连)** follows the computer's network settings, including
+  the system proxy, automatic proxy rules (PAC), and VPN/TUN routes. Choose it in
+  **New browser → Network connection** to browse without importing any nodes.
 - **World Map Picker inside Window Creation:** Pick a measured proxy exit directly
   on the interactive world map (with shared-IP and occupied-node warnings), preview
   the deduplicated real device, and atomically create + pin + bind in one step.
@@ -100,11 +103,26 @@ uv run prism-cloud-server --host 0.0.0.0 --port 8787
 
 1. Install and open **棱镜浏览器 (Prism Browser)** (on macOS, drag into Applications).
 2. Wait 2–5 seconds on first boot while the bundled offline runtime initializes.
-3. Import a subscription, add a static IP, or connect your Cloud Delivery server, then
-   click **新建浏览器 (New Browser)**.
+3. Click **新建浏览器 (New browser)**. Choose **本机直连 (Direct connection)** to use your
+   current network, or choose **代理节点 (Proxy node)** to select an airport or static IP.
 
 > Releases are unsigned under [docs/signing.md](docs/signing.md); macOS/Windows may
 > show a standard unsigned-app prompt on first launch.
+
+### In-app Browsing and Login Compatibility
+
+Use **使用内置浏览器 (Use built-in browser)** to keep tabs, profile fingerprint settings,
+isolated cookies, and the selected proxy inside the app. The bundled runtime is
+Electron 45.6.0; its UA and Client Hints follow the actual Chromium version.
+Switching runtimes no longer clears the custom UA, and editing a profile preserves
+its complete language list until you explicitly choose another language.
+
+Open the fingerprint details in a running browser to compare **本次运行配置** with
+**页面实测值**. This observes the current document, not all frames or workers, and
+does not prove that a website will accept a login. External Chrome / Edge remains
+an optional diagnostic runtime with separate storage and real device information.
+See [login compatibility](docs/login-compatibility.md) and the
+[Linux environment evaluation](docs/linux-browser-environments.md).
 
 ### From Source (Developers)
 

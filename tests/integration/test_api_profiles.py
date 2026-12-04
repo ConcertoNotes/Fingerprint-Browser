@@ -1173,3 +1173,145 @@ async def test_terminal_and_risk_domain_probe_endpoints(client, monkeypatch, tmp
         }
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assignment,node_ids",
+    [("round_robin", []), ("unique_only", ["same-node", "same-node"])],
+)
+async def test_batch_node_shortage_does_not_create_direct_profiles(client, assignment, node_ids):
+    response = await client.post(
+        "/api/v1/profiles/batch",
+        json={
+            "name_prefix": "Batch",
+            "count": 2,
+            "node_assignment": assignment,
+            "node_ids": node_ids,
+        },
+    )
+    assert response.status_code == 400
+    assert await get_profile_manager().list_profiles() == []
+
+
+@pytest.mark.asyncio
+async def test_adspower_kernel_os_switching_preview_and_batch_create(client):
+    presets_res = await client.get(
+        "/api/v1/profiles/fingerprint-presets",
+        params={"os": "windows", "kernel_family": "chromium", "kernel_brand": "edge"},
+    )
+    assert presets_res.status_code == 200
+    presets = presets_res.json()["data"]["presets"]
+    assert len(presets) > 0
+    assert all(p["os"] == "windows" for p in presets)
+
+    preview_res = await client.get(
+        "/api/v1/profiles/isolation/preview",
+        params={
+            "os": "windows",
+            "os_version": "15.0.0",
+            "kernel_family": "chromium",
+            "kernel_brand": "edge",
+            "kernel_version": 134,
+            "webrtc_policy": "spoof_exit",
+            "canvas_policy": "session_noise",
+        },
+    )
+    assert preview_res.status_code == 200
+    prev = preview_res.json()["data"]["summary"]
+    assert prev["os"] == "windows"
+    assert prev["kernel_brand"] == "edge"
+    assert prev["kernel_version"] == 134
+    assert "Edg/134.0.0.0" in prev["user_agent"]
+
+    created = await client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "win-edge-shop",
+            "isolation": {
+                "os": "windows",
+                "os_version": "15.0.0",
+                "kernel_family": "chromium",
+                "kernel_brand": "edge",
+                "kernel_version": 134,
+                "do_not_track": "on",
+                "geolocation_mode": "custom",
+                "geolocation": {"latitude": 35.68, "longitude": 139.76, "accuracy": 50},
+                "port_scan_protection": True,
+                "port_scan_allowlist": [3000],
+                "startup_urls": ["https://example.com", "https://whoer.net"],
+                "device_name": "DESKTOP-SHOP01",
+            },
+        },
+    )
+    assert created.status_code == 201
+    prof = created.json()
+    pid = prof["id"]
+    assert prof["isolation_summary"]["os"] == "windows"
+    assert prof["isolation_summary"]["kernel_brand"] == "edge"
+    assert prof["isolation_summary"]["kernel_version"] == 134
+    assert prof["isolation_summary"]["device_name"] == "DESKTOP-SHOP01"
+    assert prof["isolation_summary"]["geolocation_mode"] == "custom"
+
+    switched = await client.put(
+        f"/api/v1/profiles/{pid}",
+        json={
+            "isolation": {
+                "os": "macos",
+                "os_version": "14.6.1",
+                "architecture": "arm",
+                "kernel_family": "firefox",
+                "kernel_brand": "camoufox",
+                "kernel_version": 135,
+                "client_rects_policy": "session_noise",
+                "port_scan_protection": True,
+            }
+        },
+    )
+    assert switched.status_code == 200
+    upd = switched.json()
+    assert upd["isolation_summary"]["os"] == "macos"
+    assert upd["isolation_summary"]["kernel_family"] == "firefox"
+    assert upd["isolation_summary"]["kernel_brand"] == "camoufox"
+    assert "Firefox/135.0" in upd["isolation_summary"]["user_agent"]
+
+    batch = await client.post(
+        "/api/v1/profiles/batch",
+        json={
+            "count": 4,
+            "name_prefix": "BatchShop",
+            "start_index": 1,
+            "group": "US-Ads",
+            "tags": ["tiktok", "us"],
+            "isolation": {
+                "os": "windows",
+                "kernel_family": "chromium",
+                "kernel_brand": "chrome",
+                "kernel_version": 136,
+            },
+        },
+    )
+    assert batch.status_code == 201
+    bdata = batch.json()["data"]
+    assert bdata["created_count"] == 4
+    assert [p["name"] for p in bdata["created"]] == [
+        "BatchShop-01",
+        "BatchShop-02",
+        "BatchShop-03",
+        "BatchShop-04",
+    ]
+    hashes = {p["isolation_summary"]["fingerprint_hash"] for p in bdata["created"]}
+    assert len(hashes) == 4
+
+    reset_res = await client.post(
+        f"/api/v1/profiles/{pid}/reset-fingerprint",
+        params={
+            "os": "windows",
+            "kernel_family": "chromium",
+            "kernel_brand": "chrome",
+            "kernel_version": 135,
+        },
+    )
+    assert reset_res.status_code == 200
+    assert reset_res.json()["isolation_summary"]["os"] == "windows"
+    assert reset_res.json()["isolation_summary"]["kernel_family"] == "chromium"

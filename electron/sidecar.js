@@ -428,6 +428,7 @@ class SidecarManager {
     safeStorage = null,
     distribution = null,
     appVersion = null,
+    chromiumVersion = process.versions.chrome,
   }) {
     this.isPackaged = Boolean(isPackaged);
     this.resourcesPath = resourcesPath || "";
@@ -435,6 +436,9 @@ class SidecarManager {
     this.repoRoot = repoRoot || path.resolve(__dirname, "..");
     this.safeStorage = safeStorage || null;
     this.appVersion = typeof appVersion === "string" && appVersion.trim() ? appVersion.trim() : null;
+    this.chromiumVersion = /^\d+\.\d+\.\d+\.\d+$/.test(chromiumVersion || "")
+      ? chromiumVersion
+      : null;
 
     if (distribution && typeof distribution === "object") {
       this.distribution = normalizeDistributionConfig(distribution);
@@ -489,6 +493,12 @@ class SidecarManager {
 
     if (this.isPackaged) {
       env.CPM_BUNDLED_RUNTIME_DIR = path.join(this.resourcesPath, "runtime");
+    }
+
+    // Runtime metadata is authoritative, never a saved fingerprint/env override.
+    delete env.CPM_EMBEDDED_CHROMIUM_VERSION;
+    if (this.chromiumVersion) {
+      env.CPM_EMBEDDED_CHROMIUM_VERSION = this.chromiumVersion;
     }
 
     if (this.appVersion) {

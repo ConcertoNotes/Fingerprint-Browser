@@ -65,9 +65,9 @@ app.commandLine.appendSwitch(
   "disable-features",
   "AsyncDns,DnsOverHttps,WebRtcHideLocalIpsWithMdns"
 );
-// 4. Fail-closed DNS: block all non-loopback local OS DNS lookups so 100% of
-//    remote hostnames resolve remotely through each profile's Mihomo proxy tunnel.
-app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
+// Direct partitions need the OS resolver. Node partitions send destination
+// hostnames to their fixed HTTP proxy, including loopback destinations.
+app.commandLine.appendSwitch("blink-settings", "dnsPrefetchingEnabled=false");
 
 let mainWindow = null;
 let sidecar = null;
@@ -151,6 +151,9 @@ function registerIpcHandlers() {
   });
   handleTrusted("prism:toggle-devtools", (profileId, tabId) =>
     workspaceManager.toggleDevTools(profileId, tabId)
+  );
+  handleTrusted("prism:inspect-fingerprint", (profileId, tabId) =>
+    workspaceManager.inspectFingerprint(profileId, tabId)
   );
 
   handleTrusted("prism:export-cookies", (profileId) => workspaceManager.exportCookies(profileId));

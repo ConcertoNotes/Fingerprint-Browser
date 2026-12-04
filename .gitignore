@@ -258,6 +258,8 @@ config.ini
  
 # Claude Code local config
 .claude/
+# Local assistant notes (not project source)
+.mrdayone/
 
 # Ruff cache
 .ruff_cache/

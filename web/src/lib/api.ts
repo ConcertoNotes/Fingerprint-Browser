@@ -11,10 +11,71 @@ const API_PREFIX = '/api/v1'
 
 export type IsolationOs = 'macos' | 'windows' | 'linux'
 export type IsolationTier = 'strict' | 'standard'
-export type WebRtcPolicy = 'block' | 'spoof_exit'
-export type CanvasPolicy = 'stable_hardware' | 'session_noise'
+export type KernelFamily = 'chromium' | 'firefox'
+export type KernelBrand = 'chrome' | 'edge' | 'firefox' | 'camoufox'
+export type KernelLaunchMode = 'embedded' | 'external'
+export type KernelSource = 'builtin' | 'camoufox_cache' | 'system' | 'custom'
+export type OsArchitecture = 'x86' | 'arm'
+export type WebRtcPolicy = 'block' | 'spoof_exit' | 'forward' | 'real'
+export type CanvasPolicy = 'stable_hardware' | 'session_noise' | 'off'
+export type NoisePolicy = 'stable_hardware' | 'session_noise' | 'off'
+export type FontsPolicy = 'os_preset' | 'custom' | 'off'
+export type MediaDevicesPolicy = 'spoof' | 'real' | 'block'
+export type SpeechVoicesPolicy = 'os_preset' | 'off'
 export type LocaleMode = 'fixed' | 'follow_exit'
 export type TimezoneMode = 'fixed' | 'follow_exit'
+export type GeolocationMode = 'follow_exit' | 'custom' | 'prompt' | 'block'
+export type DoNotTrackMode = 'default' | 'on' | 'off'
+
+export interface GeolocationCoords {
+  latitude: number
+  longitude: number
+  accuracy?: number
+}
+
+export interface MediaDevicesCounts {
+  audioinput: number
+  audiooutput: number
+  videoinput: number
+}
+
+export interface FingerprintOverrides {
+  user_agent?: string | null
+  screen_width?: number | null
+  screen_height?: number | null
+  device_pixel_ratio?: number | null
+  hardware_concurrency?: number | null
+  device_memory?: number | null
+  webgl_vendor?: string | null
+  webgl_renderer?: string | null
+  fonts?: string[] | null
+  media_devices?: MediaDevicesCounts | null
+  device_name?: string | null
+  mac_address?: string | null
+}
+
+export interface KernelInfo {
+  id: string
+  name: string
+  family: KernelFamily
+  brand: KernelBrand
+  version: string
+  major?: number | null
+  launch_mode: KernelLaunchMode
+  source: KernelSource
+  executable_path?: string | null
+  available: boolean
+  is_default: boolean
+  supported_versions: number[]
+  description: string
+}
+
+export interface KernelCatalog {
+  kernels: KernelInfo[]
+  default_kernel_id: string
+  supported_chrome_majors: number[]
+  supported_firefox_majors: number[]
+}
 
 export interface BrowserSettings {
   browser_ui?: 'desktop' | 'camoufox'
@@ -40,14 +101,34 @@ export interface ProfileIsolation {
   isolation_version?: number
   policy_version: string
   tier: IsolationTier
+  kernel_family?: KernelFamily
+  kernel_brand?: KernelBrand
+  kernel_version?: number | null
+  kernel_id?: string | null
   os: IsolationOs
+  os_version?: string | null
+  architecture?: OsArchitecture | null
   preset_id?: string | null
   webrtc_policy: WebRtcPolicy
   canvas_policy: CanvasPolicy
+  webgl_policy?: NoisePolicy
+  audio_policy?: NoisePolicy
+  client_rects_policy?: NoisePolicy
+  fonts_policy?: FontsPolicy
+  media_devices_policy?: MediaDevicesPolicy
+  speech_voices_policy?: SpeechVoicesPolicy
   locale_mode: LocaleMode
   languages: string[]
   timezone_mode?: TimezoneMode
   timezone?: string | null
+  geolocation_mode?: GeolocationMode
+  geolocation?: GeolocationCoords | null
+  do_not_track?: DoNotTrackMode
+  port_scan_protection?: boolean
+  port_scan_allowlist?: number[]
+  device_name?: string | null
+  mac_address?: string | null
+  startup_urls?: string[]
   install_webrtc_guard?: boolean
   window_size?: [number, number] | number[]
   pinned_fingerprint?: Record<string, unknown>
@@ -56,39 +137,107 @@ export interface ProfileIsolation {
 
 export interface IsolationCreateInput {
   os: IsolationOs
+  os_version?: string | null
+  architecture?: OsArchitecture | null
+  kernel_family?: KernelFamily
+  kernel_brand?: KernelBrand
+  kernel_version?: number | null
+  kernel_id?: string | null
   tier?: IsolationTier
   preset_id?: string | null
   webrtc_policy?: WebRtcPolicy
   canvas_policy?: CanvasPolicy
+  webgl_policy?: NoisePolicy
+  audio_policy?: NoisePolicy
+  client_rects_policy?: NoisePolicy
+  fonts_policy?: FontsPolicy
+  media_devices_policy?: MediaDevicesPolicy
+  speech_voices_policy?: SpeechVoicesPolicy
   locale_mode?: LocaleMode
   languages?: string[]
   timezone_mode?: TimezoneMode
   timezone?: string | null
+  geolocation_mode?: GeolocationMode
+  geolocation?: GeolocationCoords | null
+  do_not_track?: DoNotTrackMode
+  port_scan_protection?: boolean
+  port_scan_allowlist?: number[]
+  device_name?: string | null
+  mac_address?: string | null
+  startup_urls?: string[]
   install_webrtc_guard?: boolean
   window_size?: [number, number]
+  fingerprint_overrides?: FingerprintOverrides | null
+  reallocate_hardware?: boolean
 }
 
 export interface IsolationSummary {
   fingerprint_hash: string
   os: string
+  os_version?: string | null
+  architecture?: string | null
+  os_label?: string | null
+  kernel_family?: KernelFamily
+  kernel_brand?: KernelBrand
+  kernel_version?: number | null
+  kernel_id?: string | null
+  kernel_label?: string | null
   tier: IsolationTier
   policy_version: string
   policy_outdated?: boolean
   screen?: string | null
+  device_pixel_ratio?: number | null
+  device_memory?: number | null
   gpu?: string | null
+  vendor?: string | null
   hardware_concurrency?: number | null
+  platform?: string | null
   user_agent?: string | null
   browser_major?: number | null
   installed_major?: number | null
   browser_outdated?: boolean
   webrtc_policy?: WebRtcPolicy
   canvas_policy?: CanvasPolicy
+  webgl_policy?: NoisePolicy
+  audio_policy?: NoisePolicy
+  client_rects_policy?: NoisePolicy
+  fonts_policy?: FontsPolicy
+  media_devices_policy?: MediaDevicesPolicy
+  speech_voices_policy?: SpeechVoicesPolicy
   locale_mode?: LocaleMode
   languages?: string[]
   timezone_mode?: TimezoneMode
   timezone?: string | null
+  geolocation_mode?: GeolocationMode
+  geolocation?: GeolocationCoords | null
+  do_not_track?: DoNotTrackMode
+  port_scan_protection?: boolean
+  port_scan_allowlist?: number[]
+  device_name?: string | null
+  mac_address?: string | null
+  startup_urls?: string[]
   install_webrtc_guard?: boolean
   preset_id?: string | null
+}
+
+export interface BatchProfileCreateInput {
+  name_prefix: string
+  count: number
+  start_index?: number
+  group?: string | null
+  tags?: string[]
+  notes?: string | null
+  isolation?: IsolationCreateInput
+  node_ids?: string[]
+  node_assignment?: 'none' | 'round_robin' | 'unique_only'
+  ip_drift_guard?: boolean
+}
+
+export interface BatchProfileCreateResult {
+  created: Profile[]
+  failed: { index: number; name: string; error: string }[]
+  total_requested: number
+  created_count: number
 }
 
 export interface IsolationPreview {
@@ -290,11 +439,19 @@ export interface BrowserReadiness {
 export interface DevicePreset {
   id: string
   os: string
+  os_version?: string | null
+  architecture?: string | null
+  os_label?: string | null
   screen?: string | null
+  device_pixel_ratio?: number | null
   hardware_concurrency?: number | null
+  device_memory?: number | null
   gpu?: string | null
   vendor?: string | null
   user_agent?: string | null
+  kernel_family?: KernelFamily | null
+  kernel_brand?: KernelBrand | null
+  kernel_version?: number | null
   fingerprint_hash?: string | null
   in_use?: boolean
 }
@@ -476,6 +633,15 @@ export const profilesAPI = {
     return unwrapEnvelope<Profile>(body)
   },
 
+  async batchCreateProfiles(data: BatchProfileCreateInput): Promise<BatchProfileCreateResult> {
+    const body = await request<unknown>(`${API_PREFIX}/profiles/batch`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    })
+    emitStatusRefresh()
+    return unwrapEnvelope<BatchProfileCreateResult>(body)
+  },
+
   async updateProfile(id: string, data: Record<string, unknown>): Promise<Profile> {
     const body = await request<unknown>(`${API_PREFIX}/profiles/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -533,6 +699,12 @@ export const profilesAPI = {
 
   async isolationPreview(params: {
     os?: IsolationOs
+    os_version?: string | null
+    architecture?: OsArchitecture | null
+    kernel_family?: KernelFamily
+    kernel_brand?: KernelBrand
+    kernel_version?: number | null
+    kernel_id?: string | null
     tier?: IsolationTier
     preset_id?: string | null
     exclude_preset_id?: string | null
@@ -541,8 +713,16 @@ export const profilesAPI = {
     return unwrapEnvelope<IsolationPreview>(body)
   },
 
-  async fingerprintPresets(os?: IsolationOs): Promise<DevicePreset[]> {
-    const body = await request<unknown>(`${API_PREFIX}/profiles/fingerprint-presets${toQuery({ os })}`)
+  async fingerprintPresets(params?: IsolationOs | {
+    os?: IsolationOs
+    os_version?: string | null
+    architecture?: OsArchitecture | null
+    kernel_family?: KernelFamily
+    kernel_brand?: KernelBrand
+    kernel_version?: number | null
+  }): Promise<DevicePreset[]> {
+    const query = typeof params === 'string' ? { os: params } : (params ?? {})
+    const body = await request<unknown>(`${API_PREFIX}/profiles/fingerprint-presets${toQuery(query)}`)
     const data = unwrapEnvelope<{ presets?: DevicePreset[] } | DevicePreset[]>(body)
     return Array.isArray(data) ? data : (data.presets ?? [])
   },
@@ -577,10 +757,20 @@ export const profilesAPI = {
     return unwrapEnvelope<Profile>(body)
   },
 
-  async resetFingerprint(id: string): Promise<Profile> {
-    const body = await request<unknown>(`${API_PREFIX}/profiles/${encodeURIComponent(id)}/reset-fingerprint`, {
-      method: 'POST',
-    })
+  async resetFingerprint(
+    id: string,
+    opts?: {
+      os?: IsolationOs
+      preset_id?: string | null
+      kernel_family?: KernelFamily
+      kernel_brand?: KernelBrand
+      kernel_version?: number | null
+    },
+  ): Promise<Profile> {
+    const body = await request<unknown>(
+      `${API_PREFIX}/profiles/${encodeURIComponent(id)}/reset-fingerprint${toQuery(opts ?? {})}`,
+      { method: 'POST' },
+    )
     return unwrapEnvelope<Profile>(body)
   },
 
@@ -623,7 +813,17 @@ export const profilesAPI = {
 }
 
 export const browsersAPI = {
-  async active(): Promise<{ active_browsers: { profile_id: string }[]; count: number }> {
+  async active(): Promise<{
+    active_browsers: {
+      profile_id: string
+      process_id?: number | null
+      launch_mode?: string
+      kernel_id?: string | null
+      kernel_family?: KernelFamily | null
+      kernel_brand?: KernelBrand | null
+    }[]
+    count: number
+  }> {
     const body = await request<unknown>(`${API_PREFIX}/browsers/active`)
     return unwrapEnvelope(body)
   },
@@ -632,6 +832,41 @@ export const browsersAPI = {
     const body = await request<unknown>(`${API_PREFIX}/browsers/close-all`, { method: 'POST' })
     emitStatusRefresh()
     return unwrapEnvelope(body)
+  },
+}
+
+export const kernelsAPI = {
+  async list(): Promise<KernelCatalog> {
+    const body = await request<unknown>(`${API_PREFIX}/system/kernels`)
+    return unwrapEnvelope<KernelCatalog>(body)
+  },
+
+  async registerCustom(data: {
+    name: string
+    family: KernelFamily
+    brand?: KernelBrand | null
+    executable_path: string
+    version?: string | null
+  }): Promise<KernelInfo> {
+    const body = await request<unknown>(`${API_PREFIX}/system/kernels/custom`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    })
+    return unwrapEnvelope<KernelInfo>(body)
+  },
+
+  async removeCustom(kernelId: string): Promise<void> {
+    await request<unknown>(`${API_PREFIX}/system/kernels/custom/${encodeURIComponent(kernelId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  async setDefault(kernelId: string): Promise<KernelInfo> {
+    const body = await request<unknown>(`${API_PREFIX}/system/kernels/default`, {
+      method: 'POST',
+      body: JSON.stringify({ kernel_id: kernelId }),
+    })
+    return unwrapEnvelope<KernelInfo>(body)
   },
 }
 
@@ -716,4 +951,46 @@ export const OS_LABELS: Record<string, string> = {
   windows: 'Windows',
   macos: 'macOS',
   linux: 'Linux',
+}
+
+export const KERNEL_BRAND_LABELS: Record<string, string> = {
+  chrome: 'Chrome',
+  edge: 'Edge',
+  camoufox: 'Camoufox',
+  firefox: 'Firefox',
+}
+
+export function profileKernelFamily(profile: Profile): KernelFamily {
+  return profile.isolation_summary?.kernel_family ?? profile.isolation?.kernel_family ?? 'chromium'
+}
+
+export function profileKernelBrand(profile: Profile): KernelBrand {
+  const family = profileKernelFamily(profile)
+  return (
+    profile.isolation_summary?.kernel_brand ??
+    profile.isolation?.kernel_brand ??
+    (family === 'firefox' ? 'camoufox' : 'chrome')
+  )
+}
+
+export function profileKernelLabel(profile: Profile): string {
+  if (profile.isolation_summary?.kernel_label) {
+    return profile.isolation_summary.kernel_label
+  }
+  const brand = profileKernelBrand(profile)
+  const ver =
+    profile.isolation_summary?.kernel_version ??
+    profile.isolation?.kernel_version ??
+    profile.isolation_summary?.browser_major ??
+    profile.fingerprint?.browser_major
+  const base = KERNEL_BRAND_LABELS[brand] ?? brand
+  return ver ? `${base} ${ver}` : base
+}
+
+export function profileOsLabel(profile: Profile): string {
+  if (profile.isolation_summary?.os_label) {
+    return profile.isolation_summary.os_label
+  }
+  const os = profile.isolation_summary?.os ?? profile.isolation?.os ?? profile.browser_settings?.os ?? 'macos'
+  return OS_LABELS[os] ?? os
 }

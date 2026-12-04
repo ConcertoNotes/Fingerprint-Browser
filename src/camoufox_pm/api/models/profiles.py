@@ -11,19 +11,69 @@ from camoufox_pm.core.proxy_check import Level, ProxyCheckResult
 
 
 class IsolationInput(BaseModel):
-    """Optional isolation overrides when creating or updating a profile."""
+    """Optional kernel, platform, and fingerprint overrides when creating or updating a profile."""
 
+    kernel_family: Literal["chromium", "firefox"] | None = None
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = None
+    kernel_version: int | None = Field(default=None, ge=90, le=999)
+    kernel_id: str | None = None
     os: Literal["macos", "windows", "linux"] | None = None
+    os_version: str | None = None
+    architecture: Literal["x86", "arm"] | None = None
     tier: Literal["strict", "standard"] | None = None
     preset_id: str | None = None
-    webrtc_policy: Literal["block", "spoof_exit"] | None = None
-    canvas_policy: Literal["stable_hardware", "session_noise"] | None = None
+    webrtc_policy: Literal["block", "spoof_exit", "forward", "real"] | None = None
+    canvas_policy: Literal["stable_hardware", "session_noise", "off"] | None = None
+    webgl_policy: Literal["stable_hardware", "session_noise", "off"] | None = None
+    audio_policy: Literal["stable_hardware", "session_noise", "off"] | None = None
+    client_rects_policy: Literal["stable_hardware", "session_noise", "off"] | None = None
+    fonts_policy: Literal["os_preset", "custom", "off"] | None = None
+    media_devices_policy: Literal["spoof", "real", "block"] | None = None
+    speech_voices_policy: Literal["os_preset", "off"] | None = None
     locale_mode: Literal["fixed", "follow_exit"] | None = None
     languages: list[str] | None = None
     timezone_mode: Literal["fixed", "follow_exit"] | None = None
     timezone: str | None = None
+    geolocation_mode: Literal["follow_exit", "custom", "prompt", "block"] | None = None
+    geolocation: dict[str, float] | None = None
+    do_not_track: Literal["default", "on", "off"] | None = None
+    port_scan_protection: bool | None = None
+    port_scan_allowlist: list[int] | None = None
+    device_name: str | None = None
+    mac_address: str | None = None
+    startup_urls: list[str] | None = None
     install_webrtc_guard: bool | None = None
     window_size: tuple[int, int] | None = None
+    fingerprint_overrides: dict[str, Any] | None = None
+    reallocate_hardware: bool | None = None
+
+
+class BatchProfileCreateRequest(BaseModel):
+    """Request body for batch-creating multiple isolated browser profiles."""
+
+    name_prefix: str = Field(..., min_length=1, max_length=120)
+    count: int = Field(..., ge=1, le=50)
+    start_index: int = Field(default=1, ge=1, le=9999)
+    group: str | None = None
+    tags: ProfileTags = Field(default_factory=list)
+    notes: str | None = Field(default=None, max_length=1000)
+    isolation: IsolationInput | None = None
+    node_ids: list[str] = Field(default_factory=list)
+    node_assignment: Literal["none", "round_robin", "unique_only"] = "none"
+    ip_drift_guard: bool = True
+
+
+class BatchProfileFailure(BaseModel):
+    index: int
+    name: str
+    error: str
+
+
+class BatchProfileCreateResponse(BaseModel):
+    created: list["ProfileResponse"]
+    failed: list[BatchProfileFailure] = Field(default_factory=list)
+    total_requested: int
+    created_count: int
 
 
 class ProfileCreateRequest(BaseModel):
@@ -257,6 +307,10 @@ class ActiveBrowserInfo(BaseModel):
     profile_id: str
     process_id: int | None
     started_at: datetime
+    launch_mode: str = "embedded"
+    kernel_id: str | None = None
+    kernel_family: str | None = None
+    kernel_brand: str | None = None
 
 
 class ActiveBrowsersResponse(BaseModel):

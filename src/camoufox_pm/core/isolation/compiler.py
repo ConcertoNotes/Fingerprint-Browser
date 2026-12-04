@@ -13,11 +13,14 @@ from .. import geoip
 from ..fs_permissions import create_private_directory, protect_path, reject_reparse_paths
 from .chrome_presets import (
     DEFAULT_CHROME_MAJOR,
-    build_chrome_user_agent,
+    DEFAULT_FIREFOX_MAJOR,
+    build_kernel_user_agent,
     build_pinned_fingerprint,
     get_chrome_preset,
     list_chrome_presets,
+    normalize_kernel_choice,
     normalize_pinned_fingerprint,
+    os_version_label,
     preset_from_curated,
 )
 from .models import (
@@ -63,7 +66,19 @@ def _target_chrome_major(policy: IsolationPolicy) -> int:
     return policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR
 
 
-def _preset_passes_filters(preset: dict[str, Any], policy: IsolationPolicy) -> bool:
+def _target_firefox_major(policy: IsolationPolicy) -> int:
+    return policy.recommended_camoufox_major or DEFAULT_FIREFOX_MAJOR
+
+
+def _target_major_for_kernel(policy: IsolationPolicy, kernel_family: str) -> int:
+    if str(kernel_family).lower() == "firefox":
+        return _target_firefox_major(policy)
+    return _target_chrome_major(policy)
+
+
+def _preset_passes_filters(
+    preset: dict[str, Any], policy: IsolationPolicy, kernel_family: str = "chromium"
+) -> bool:
     filters = policy.preset_filters
     width = preset.get("screen_width")
     height = preset.get("screen_height")
@@ -81,20 +96,27 @@ def _preset_passes_filters(preset: dict[str, Any], policy: IsolationPolicy) -> b
         return False
 
     ua = str(preset.get("user_agent") or "")
-    match = _CHROME_UA_RE.search(ua)
-    if match and int(match.group(1)) < filters.min_chrome_major:
-        return False
+    if str(kernel_family).lower() != "firefox":
+        match = _CHROME_UA_RE.search(ua)
+        if match and int(match.group(1)) < filters.min_chrome_major:
+            return False
 
     return True
 
 
 def _raw_preset_entries(
-    os_name: str | None, policy: IsolationPolicy
+    os_name: str | None,
+    policy: IsolationPolicy,
+    *,
+    kernel_family: str = "chromium",
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
 ) -> list[tuple[str, str, str, dict[str, Any]]]:
     """Return ``(preset_id, os_name, source, canonical_preset)`` tuples across cloud + built-in pools."""
     entries: list[tuple[str, str, str, dict[str, Any]]] = []
     wanted = {os_name.lower()} if os_name else {"macos", "windows", "linux"}
-    major = _target_chrome_major(policy)
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
+    major = int(kernel_version or _target_major_for_kernel(policy, family))
 
     for idx, raw_curated in enumerate(policy.curated_presets):
         c_os = str(raw_curated.get("os") or "").lower()
@@ -102,39 +124,66 @@ def _raw_preset_entries(
             continue
         pid = str(raw_curated.get("id") or f"cloud:{c_os}:{idx}")
         normalized = preset_from_curated(raw_curated, pid)
-        if not normalized.get("user_agent"):
-            normalized["user_agent"] = build_chrome_user_agent(c_os, major)
+        normalized["user_agent"] = build_kernel_user_agent(
+            c_os, kernel_family=family, kernel_brand=brand, kernel_version=major
+        )
+        normalized["chrome_major"] = major
+        normalized["kernel_family"] = family
+        normalized["kernel_brand"] = brand
+        normalized["kernel_version"] = major
         entries.append((pid, c_os, "cloud", normalized))
 
     for name in ("macos", "windows", "linux"):
         if name not in wanted:
             continue
         for preset in list_chrome_presets(name):
-            preset["user_agent"] = build_chrome_user_agent(name, major)
+            preset["user_agent"] = build_kernel_user_agent(
+                name, kernel_family=family, kernel_brand=brand, kernel_version=major
+            )
             preset["chrome_major"] = major
+            preset["kernel_family"] = family
+            preset["kernel_brand"] = brand
+            preset["kernel_version"] = major
             entries.append((preset["id"], name, "builtin", preset))
 
     return entries
 
 
 def _lookup_raw_preset(
-    preset_id: str, policy: IsolationPolicy
+    preset_id: str,
+    policy: IsolationPolicy,
+    *,
+    kernel_family: str = "chromium",
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Resolve a preset ID against curated cloud presets first, then built-in Chrome presets."""
-    major = _target_chrome_major(policy)
+    """Resolve a preset ID against curated cloud presets first, then built-in presets."""
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
+    major = int(kernel_version or _target_major_for_kernel(policy, family))
     for idx, raw_curated in enumerate(policy.curated_presets):
         c_os = str(raw_curated.get("os") or "").lower()
         cid = str(raw_curated.get("id") or f"cloud:{c_os}:{idx}")
         if cid == preset_id and c_os in {"macos", "windows", "linux"}:
             normalized = preset_from_curated(raw_curated, cid)
-            normalized["user_agent"] = build_chrome_user_agent(c_os, major)
+            normalized["user_agent"] = build_kernel_user_agent(
+                c_os, kernel_family=family, kernel_brand=brand, kernel_version=major
+            )
+            normalized["chrome_major"] = major
+            normalized["kernel_family"] = family
+            normalized["kernel_brand"] = brand
+            normalized["kernel_version"] = major
             return c_os, normalized
 
     found = get_chrome_preset(preset_id)
     if found is not None:
         os_name = str(found["os"])
-        found["user_agent"] = build_chrome_user_agent(os_name, major)
+        found["user_agent"] = build_kernel_user_agent(
+            os_name, kernel_family=family, kernel_brand=brand, kernel_version=major
+        )
         found["chrome_major"] = major
+        found["kernel_family"] = family
+        found["kernel_brand"] = brand
+        found["kernel_version"] = major
         return os_name, found
     return None
 
@@ -146,15 +195,36 @@ def list_filtered_presets(
     *,
     used_preset_ids: set[str] | None = None,
     used_signatures: set[str] | None = None,
+    kernel_family: str = "chromium",
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
+    os_version: str | None = None,
+    architecture: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List quality-filtered real desktop Chrome device presets annotated with ``in_use``."""
+    """List quality-filtered real desktop device presets annotated with ``in_use``."""
     hashes = used_hashes or set()
     preset_ids = used_preset_ids or set()
     signatures = used_signatures or set()
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
 
     results: list[dict[str, Any]] = []
-    for preset_id, p_os, source, preset in _raw_preset_entries(os_name, policy):
-        if not _preset_passes_filters(preset, policy):
+    for preset_id, p_os, source, preset in _raw_preset_entries(
+        os_name,
+        policy,
+        kernel_family=family,
+        kernel_brand=brand,
+        kernel_version=kernel_version,
+    ):
+        if not _preset_passes_filters(preset, policy, kernel_family=family):
+            continue
+        if os_version and str(preset.get("platform_version") or "") != os_version:
+            if p_os == "windows" and os_version.startswith("10."):
+                if not str(preset.get("platform_version") or "").startswith("10."):
+                    continue
+            elif p_os == "windows" and os_version.startswith("15."):
+                if str(preset.get("platform_version") or "").startswith("10."):
+                    continue
+        if architecture and str(preset.get("architecture") or "").lower() != architecture.lower():
             continue
         fp_hash = compute_preset_hash(preset)
         hw_sig = compute_hardware_signature(preset)
@@ -163,16 +233,26 @@ def list_filtered_presets(
             or (bool(fp_hash) and fp_hash in hashes)
             or (bool(hw_sig) and hw_sig in signatures)
         )
+        p_ver = str(preset.get("platform_version") or "")
+        p_arch = str(preset.get("architecture") or "")
         results.append(
             {
                 "id": preset_id,
                 "os": p_os,
+                "os_version": p_ver,
+                "architecture": p_arch,
+                "os_label": os_version_label(p_os, p_ver, p_arch),
                 "source": source,
                 "screen": f"{preset['screen_width']}x{preset['screen_height']}",
+                "device_pixel_ratio": preset.get("device_pixel_ratio", 1),
                 "hardware_concurrency": preset["hardware_concurrency"],
+                "device_memory": preset.get("device_memory", 8),
                 "gpu": preset["webgl_renderer"],
                 "vendor": preset["webgl_vendor"],
                 "user_agent": preset["user_agent"],
+                "kernel_family": family,
+                "kernel_brand": brand,
+                "kernel_version": preset.get("kernel_version"),
                 "fingerprint_hash": fp_hash,
                 "hardware_signature": hw_sig,
                 "in_use": in_use,
@@ -191,6 +271,43 @@ def _default_window_for_pin(pin: dict[str, Any]) -> tuple[int, int]:
     return (1366, 860)
 
 
+def _clean_startup_urls(raw_urls: list[str] | None) -> list[str]:
+    if not raw_urls:
+        return []
+    cleaned: list[str] = []
+    for item in raw_urls:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text):
+            text = f"https://{text}"
+        if text.lower().startswith(("http://", "https://")) and text not in cleaned:
+            cleaned.append(text[:1024])
+        if len(cleaned) >= 12:
+            break
+    return cleaned
+
+
+def _clean_geolocation(raw_geo: dict[str, Any] | None) -> dict[str, float] | None:
+    if not isinstance(raw_geo, dict):
+        return None
+    lat = raw_geo.get("latitude", raw_geo.get("lat"))
+    lon = raw_geo.get("longitude", raw_geo.get("lon"))
+    if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        return None
+    if not (-90.0 <= float(lat) <= 90.0 and -180.0 <= float(lon) <= 180.0):
+        return None
+    acc = raw_geo.get("accuracy", 35.0)
+    accuracy = float(acc) if isinstance(acc, (int, float)) and float(acc) > 0 else 35.0
+    return {
+        "latitude": round(float(lat), 6),
+        "longitude": round(float(lon), 6),
+        "accuracy": round(min(10000.0, accuracy), 1),
+    }
+
+
 def allocate_isolation(
     os_choice: str | None = None,
     tier: Literal["strict", "standard"] | None = None,
@@ -201,16 +318,37 @@ def allocate_isolation(
     existing_preset_ids: set[str] | None = None,
     existing_signatures: set[str] | None = None,
     exclude_preset_ids: set[str] | None = None,
-    webrtc_policy: Literal["block", "spoof_exit"] | None = None,
-    canvas_policy: Literal["stable_hardware", "session_noise"] | None = None,
+    kernel_family: Literal["chromium", "firefox"] | None = None,
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = None,
+    kernel_version: int | None = None,
+    kernel_id: str | None = None,
+    os_version: str | None = None,
+    architecture: Literal["x86", "arm"] | None = None,
+    webrtc_policy: Literal["block", "spoof_exit", "forward", "real"] | None = None,
+    canvas_policy: Literal["stable_hardware", "session_noise", "off"] | None = None,
+    webgl_policy: Literal["stable_hardware", "session_noise", "off"] | None = None,
+    audio_policy: Literal["stable_hardware", "session_noise", "off"] | None = None,
+    client_rects_policy: Literal["stable_hardware", "session_noise", "off"] | None = None,
+    fonts_policy: Literal["os_preset", "custom", "off"] | None = None,
+    media_devices_policy: Literal["spoof", "real", "block"] | None = None,
+    speech_voices_policy: Literal["os_preset", "off"] | None = None,
     locale_mode: Literal["fixed", "follow_exit"] | None = None,
     languages: list[str] | None = None,
     timezone_mode: Literal["fixed", "follow_exit"] | None = None,
     timezone: str | None = None,
+    geolocation_mode: Literal["follow_exit", "custom", "prompt", "block"] | None = None,
+    geolocation: dict[str, Any] | None = None,
+    do_not_track: Literal["default", "on", "off"] | None = None,
+    port_scan_protection: bool | None = None,
+    port_scan_allowlist: list[int] | None = None,
+    device_name: str | None = None,
+    mac_address: str | None = None,
+    startup_urls: list[str] | None = None,
     install_webrtc_guard: bool | None = None,
     window_size: tuple[int, int] | None = None,
+    fingerprint_overrides: dict[str, Any] | None = None,
 ) -> ProfileIsolation:
-    """Allocate and immediately pin a deduplicated real-device Chromium ``ProfileIsolation``."""
+    """Allocate and immediately pin a deduplicated real-device ``ProfileIsolation``."""
     used_hashes = set(existing_hashes or ())
     used_presets = set(existing_preset_ids or ())
     used_sigs = set(existing_signatures or ())
@@ -220,11 +358,27 @@ def allocate_isolation(
     if chosen_os not in {"macos", "windows", "linux"}:
         raise ValueError(f"Unsupported operating system: {os_choice!r}")
 
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
+    chosen_major = int(kernel_version or _target_major_for_kernel(policy, family))
     chosen_tier: Literal["strict", "standard"] = tier or policy.default_tier
-    chosen_webrtc: Literal["block", "spoof_exit"] = webrtc_policy or policy.default_webrtc_policy
-    chosen_canvas: Literal["stable_hardware", "session_noise"] = (
+    chosen_webrtc: Literal["block", "spoof_exit", "forward", "real"] = (
+        webrtc_policy or policy.default_webrtc_policy
+    )
+    chosen_canvas: Literal["stable_hardware", "session_noise", "off"] = (
         canvas_policy or policy.default_canvas_policy
     )
+    chosen_webgl: Literal["stable_hardware", "session_noise", "off"] = (
+        webgl_policy or "stable_hardware"
+    )
+    chosen_audio: Literal["stable_hardware", "session_noise", "off"] = (
+        audio_policy or "stable_hardware"
+    )
+    chosen_rects: Literal["stable_hardware", "session_noise", "off"] = (
+        client_rects_policy or "stable_hardware"
+    )
+    chosen_fonts_policy: Literal["os_preset", "custom", "off"] = fonts_policy or "os_preset"
+    chosen_media_policy: Literal["spoof", "real", "block"] = media_devices_policy or "spoof"
+    chosen_speech_policy: Literal["os_preset", "off"] = speech_voices_policy or "os_preset"
     chosen_locale_mode: Literal["fixed", "follow_exit"] = locale_mode or policy.default_locale_mode
     chosen_languages = list(languages) if languages else list(policy.default_languages)
     chosen_tz_mode: Literal["fixed", "follow_exit"] = timezone_mode or policy.default_timezone_mode
@@ -234,23 +388,62 @@ def allocate_isolation(
         chosen_tz = policy.default_timezone
     else:
         chosen_tz = None
+    chosen_geo_mode: Literal["follow_exit", "custom", "prompt", "block"] = (
+        geolocation_mode or "follow_exit"
+    )
+    chosen_geo = _clean_geolocation(geolocation) if chosen_geo_mode == "custom" else None
+    chosen_dnt: Literal["default", "on", "off"] = do_not_track or "default"
+    chosen_port_scan = True if port_scan_protection is None else bool(port_scan_protection)
+    chosen_allowlist = [
+        int(p) for p in (port_scan_allowlist or []) if isinstance(p, int) and 1 <= p <= 65535
+    ][:32]
+    chosen_startup = _clean_startup_urls(startup_urls)
     chosen_guard = (
         policy.install_webrtc_guard if install_webrtc_guard is None else bool(install_webrtc_guard)
     )
 
-    major = _target_chrome_major(policy)
+    ov = dict(fingerprint_overrides or {})
     selected_preset_id: str | None = None
     pinned: dict[str, Any] = {}
     fp_hash = ""
 
+    def _build_pin(raw_preset: dict[str, Any]) -> dict[str, Any]:
+        return build_pinned_fingerprint(
+            raw_preset,
+            chrome_major=chosen_major,
+            kernel_family=family,
+            kernel_brand=brand,
+            kernel_version=chosen_major,
+            os_version=os_version,
+            architecture=architecture,
+            user_agent=ov.get("user_agent"),
+            screen_width=ov.get("screen_width"),
+            screen_height=ov.get("screen_height"),
+            device_pixel_ratio=ov.get("device_pixel_ratio"),
+            hardware_concurrency=ov.get("hardware_concurrency"),
+            device_memory=ov.get("device_memory"),
+            webgl_vendor=ov.get("webgl_vendor"),
+            webgl_renderer=ov.get("webgl_renderer"),
+            fonts=ov.get("fonts"),
+            device_name=device_name or ov.get("device_name"),
+            mac_address=mac_address or ov.get("mac_address"),
+            media_devices=ov.get("media_devices"),
+        )
+
     if preset_id is not None:
-        looked_up = _lookup_raw_preset(preset_id, policy)
+        looked_up = _lookup_raw_preset(
+            preset_id,
+            policy,
+            kernel_family=family,
+            kernel_brand=brand,
+            kernel_version=chosen_major,
+        )
         if looked_up is None:
             raise ValueError(f"Unknown fingerprint preset: {preset_id}")
         resolved_os, raw_preset = looked_up
         chosen_os = resolved_os
         selected_preset_id = preset_id
-        pinned = build_pinned_fingerprint(raw_preset, chrome_major=major)
+        pinned = _build_pin(raw_preset)
         fp_hash = compute_fingerprint_hash(pinned)
     else:
         candidates = list_filtered_presets(
@@ -259,9 +452,31 @@ def allocate_isolation(
             used_hashes=used_hashes,
             used_preset_ids=used_presets,
             used_signatures=used_sigs,
+            kernel_family=family,
+            kernel_brand=brand,
+            kernel_version=chosen_major,
+            os_version=os_version,
+            architecture=architecture,
         )
+        if not candidates and (os_version or architecture):
+            candidates = list_filtered_presets(
+                chosen_os,
+                policy,
+                used_hashes=used_hashes,
+                used_preset_ids=used_presets,
+                used_signatures=used_sigs,
+                kernel_family=family,
+                kernel_brand=brand,
+                kernel_version=chosen_major,
+            )
         if not candidates:
-            for pid, p_os, source, raw in _raw_preset_entries(chosen_os, policy):
+            for pid, p_os, source, raw in _raw_preset_entries(
+                chosen_os,
+                policy,
+                kernel_family=family,
+                kernel_brand=brand,
+                kernel_version=chosen_major,
+            ):
                 candidates.append(
                     {
                         "id": pid,
@@ -287,11 +502,17 @@ def allocate_isolation(
             ordered = shuffled_fb
 
         for candidate in ordered[:32]:
-            looked_up = _lookup_raw_preset(candidate["id"], policy)
+            looked_up = _lookup_raw_preset(
+                candidate["id"],
+                policy,
+                kernel_family=family,
+                kernel_brand=brand,
+                kernel_version=chosen_major,
+            )
             if looked_up is None:
                 continue
             _, raw_preset = looked_up
-            attempt_pin = build_pinned_fingerprint(raw_preset, chrome_major=major)
+            attempt_pin = _build_pin(raw_preset)
             attempt_hash = compute_fingerprint_hash(attempt_pin)
             selected_preset_id = candidate["id"]
             pinned = attempt_pin
@@ -300,19 +521,45 @@ def allocate_isolation(
                 break
 
     final_window = window_size or _default_window_for_pin(pinned)
+    final_os_version = os_version or (
+        str(pinned.get("platform_version")) if pinned.get("platform_version") else None
+    )
+    final_arch = architecture or (
+        "arm" if str(pinned.get("architecture") or "").lower() == "arm" else "x86"
+    )
 
     return ProfileIsolation(
         isolation_version=1,
         policy_version=policy.policy_version,
         tier=chosen_tier,
+        kernel_family=family,
+        kernel_brand=brand,
+        kernel_version=kernel_version,
+        kernel_id=kernel_id,
         os=chosen_os,  # type: ignore[arg-type]
+        os_version=final_os_version,
+        architecture=final_arch,  # type: ignore[arg-type]
         preset_id=selected_preset_id,
         webrtc_policy=chosen_webrtc,
         canvas_policy=chosen_canvas,
+        webgl_policy=chosen_webgl,
+        audio_policy=chosen_audio,
+        client_rects_policy=chosen_rects,
+        fonts_policy=chosen_fonts_policy,
+        media_devices_policy=chosen_media_policy,
+        speech_voices_policy=chosen_speech_policy,
         locale_mode=chosen_locale_mode,
         languages=chosen_languages,
         timezone_mode=chosen_tz_mode,
         timezone=chosen_tz,
+        geolocation_mode=chosen_geo_mode,
+        geolocation=chosen_geo,
+        do_not_track=chosen_dnt,
+        port_scan_protection=chosen_port_scan,
+        port_scan_allowlist=chosen_allowlist,
+        device_name=pinned.get("device_name"),
+        mac_address=pinned.get("mac_address"),
+        startup_urls=chosen_startup,
         install_webrtc_guard=chosen_guard,
         window_size=final_window,
         pinned_fingerprint=pinned,
@@ -390,11 +637,30 @@ def compile_session_payload(
     exit_country: str | None = None,
     exit_city: str | None = None,
     include_proxy_secrets: bool = True,
+    kernel_descriptor: dict[str, Any] | None = None,
+    launch_mode: Literal["embedded", "external"] = "embedded",
+    process_id: int | None = None,
 ) -> dict[str, Any]:
-    """Build the Electron ``WebContentsView`` + CDP isolation session descriptor."""
-    major = _target_chrome_major(policy)
+    """Build the Electron ``WebContentsView`` + CDP or External Kernel session descriptor."""
+    family, brand = normalize_kernel_choice(isolation.kernel_family, isolation.kernel_brand)
+    major = int(isolation.kernel_version or _target_major_for_kernel(policy, family))
     raw_pin = dict(isolation.pinned_fingerprint or getattr(profile, "fingerprint", None) or {})
-    pinned = normalize_pinned_fingerprint(raw_pin, os_hint=isolation.os, chrome_major=major)
+    pinned = normalize_pinned_fingerprint(
+        raw_pin,
+        os_hint=isolation.os,
+        chrome_major=major,
+        kernel_family=family,
+        kernel_brand=brand,
+        kernel_version=isolation.kernel_version,
+    )
+    if isolation.os_version:
+        pinned["platform_version"] = isolation.os_version
+    if isolation.architecture:
+        pinned["architecture"] = isolation.architecture
+    if isolation.device_name:
+        pinned["device_name"] = isolation.device_name
+    if isolation.mac_address:
+        pinned["mac_address"] = isolation.mac_address
 
     # Respect explicit browser_settings.hardware_concurrency override if set.
     bs = getattr(profile, "browser_settings", None)
@@ -406,15 +672,13 @@ def compile_session_payload(
     ):
         pinned["hardware_concurrency"] = bs.hardware_concurrency
 
+    geo_record = geoip.lookup(exit_ip) if exit_ip else None
+
     # Timezone: fixed Los Angeles by default; follow exit GeoIP when dynamic.
     if isolation.timezone_mode == "fixed":
         resolved_tz = isolation.timezone or policy.default_timezone
     else:
-        geo_tz: str | None = None
-        if exit_ip:
-            record = geoip.lookup(exit_ip)
-            if record and record.timezone:
-                geo_tz = record.timezone
+        geo_tz = geo_record.timezone if (geo_record and geo_record.timezone) else None
         resolved_tz = geo_tz or policy.default_timezone
 
     # Languages: fixed en-US by default; follow exit country when dynamic.
@@ -425,6 +689,18 @@ def compile_session_payload(
     else:
         resolved_languages = list(isolation.languages or policy.default_languages)
 
+    # Geolocation coordinates
+    resolved_geo: dict[str, float] | None = None
+    if isolation.geolocation_mode == "custom" and isinstance(isolation.geolocation, dict):
+        resolved_geo = _clean_geolocation(isolation.geolocation)
+    elif isolation.geolocation_mode == "follow_exit" and geo_record is not None:
+        if geo_record.latitude is not None and geo_record.longitude is not None:
+            resolved_geo = {
+                "latitude": round(float(geo_record.latitude), 6),
+                "longitude": round(float(geo_record.longitude), 6),
+                "accuracy": 35.0,
+            }
+
     proxy = _proxy_payload(profile, network)
     if proxy is not None and not include_proxy_secrets:
         proxy = {
@@ -434,20 +710,51 @@ def compile_session_payload(
         }
 
     fp_hash = isolation.fingerprint_hash or compute_fingerprint_hash(pinned)
+    kernel_info = dict(kernel_descriptor or {})
+    kernel_info.setdefault("id", isolation.kernel_id or "embedded-chromium")
+    kernel_info.setdefault("family", family)
+    kernel_info.setdefault("brand", brand)
+    kernel_info.setdefault("version", isolation.kernel_version)
+    kernel_info.setdefault("launch_mode", launch_mode)
+
     return {
         "profile_id": profile.id,
         "status": "ready",
+        "launch_mode": launch_mode,
+        "process_id": process_id,
+        "kernel": kernel_info,
+        "startup_urls": list(isolation.startup_urls),
         "proxy": proxy,
         "exit_ip": exit_ip,
         "exit_country": exit_country,
         "exit_city": exit_city,
         "isolation": {
             "os": isolation.os,
+            "os_version": isolation.os_version or pinned.get("platform_version"),
+            "architecture": isolation.architecture or pinned.get("architecture"),
             "tier": isolation.tier,
+            "kernel_family": family,
+            "kernel_brand": brand,
+            "kernel_version": isolation.kernel_version,
+            "kernel_id": isolation.kernel_id,
             "timezone": resolved_tz,
             "languages": resolved_languages,
             "webrtc_policy": isolation.webrtc_policy,
             "canvas_policy": isolation.canvas_policy,
+            "webgl_policy": isolation.webgl_policy,
+            "audio_policy": isolation.audio_policy,
+            "client_rects_policy": isolation.client_rects_policy,
+            "fonts_policy": isolation.fonts_policy,
+            "media_devices_policy": isolation.media_devices_policy,
+            "speech_voices_policy": isolation.speech_voices_policy,
+            "geolocation_mode": isolation.geolocation_mode,
+            "geolocation": resolved_geo,
+            "do_not_track": isolation.do_not_track,
+            "port_scan_protection": isolation.port_scan_protection,
+            "port_scan_allowlist": list(isolation.port_scan_allowlist),
+            "device_name": isolation.device_name or pinned.get("device_name"),
+            "mac_address": isolation.mac_address or pinned.get("mac_address"),
+            "window_size": [isolation.window_size[0], isolation.window_size[1]],
             "fingerprint_hash": fp_hash,
             "policy_version": isolation.policy_version,
             "pinned_fingerprint": pinned,

@@ -13,6 +13,7 @@ import {
   FolderPlus,
   Globe2,
   KeyRound,
+  Layers,
   LayoutGrid,
   List,
   LoaderCircle,
@@ -31,6 +32,7 @@ import {
   X,
 } from 'lucide-react'
 
+import { BatchCreateModal } from '@/components/batch-create-modal'
 import { BatchProfileOperations } from '@/components/batch-profile-operations'
 import { BrowserSetup } from '@/components/browser-setup'
 import { CookieTransfer } from '@/components/cookie-transfer'
@@ -48,13 +50,16 @@ import {
   browsersAPI,
   formatLastUsed,
   groupsAPI,
-  OS_LABELS,
   profileFingerprintHash,
+  profileKernelFamily,
+  profileKernelLabel,
+  profileOsLabel,
   profilesAPI,
   readExitIpDrift,
   shortGpuName,
   type ExitIpDriftDetail,
   type Group,
+  type KernelFamily,
   type Profile,
 } from '@/lib/api'
 import type { BatchTarget } from '@/lib/batch-queue'
@@ -93,7 +98,7 @@ export default function BrowsersWorkspacePage() {
   const [profiles, setProfiles] = useState<Profile[]>([])
   const [groups, setGroups] = useState<Group[]>([])
   const [running, setRunning] = useState<Set<string>>(new Set())
-  const [bindings, setBindings] = useState<Record<string, Binding>>({})
+  const [bindings, setBindings] = useState<Record<string, Binding> | null>(null)
   const [maskIps, setMaskIps] = useState(false)
   const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null)
   const [loading, setLoading] = useState(true)
@@ -104,6 +109,8 @@ export default function BrowsersWorkspacePage() {
   const [groupFilter, setGroupFilter] = useState<string | null>(null)
   const [tagFilter, setTagFilter] = useState<string>('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [kernelFilter, setKernelFilter] = useState<'all' | KernelFamily>('all')
+  const [osFilter, setOsFilter] = useState<'all' | 'windows' | 'macos'>('all')
 
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
   const [pushingIds, setPushingIds] = useState<Set<string>>(new Set())
@@ -114,6 +121,7 @@ export default function BrowsersWorkspacePage() {
 
   // Modals & popovers
   const [createOpen, setCreateOpen] = useState(false)
+  const [batchCreateOpen, setBatchCreateOpen] = useState(false)
   const [editing, setEditing] = useState<Profile | null>(null)
   const [auditFor, setAuditFor] = useState<Profile | null>(null)
   const [driftBlock, setDriftBlock] = useState<{ profile: Profile; drift: ExitIpDriftDetail } | null>(null)
@@ -212,19 +220,25 @@ export default function BrowsersWorkspacePage() {
         const isRunning = activeRunning.has(profile.id)
         if (statusFilter === 'running' && !isRunning) return false
         if (statusFilter === 'stopped' && isRunning) return false
+        if (kernelFilter !== 'all' && profileKernelFamily(profile) !== kernelFilter) return false
+        const profOs = profile.isolation_summary?.os ?? profile.isolation?.os ?? profile.browser_settings?.os ?? 'macos'
+        if (osFilter !== 'all' && profOs !== osFilter) return false
         if (groupFilter === '__ungrouped__' && profile.group) return false
         if (groupFilter && groupFilter !== '__ungrouped__' && profile.group !== groupFilter) return false
         if (tagFilter && !(profile.tags ?? []).includes(tagFilter)) return false
         if (!q) return true
-        const binding = bindings[profile.id]
+        const binding = bindings?.[profile.id]
         const hash = profileFingerprintHash(profile)
         return [
           profile.name,
           profile.notes,
           profile.id,
           hash,
+          profileKernelLabel(profile),
+          profileOsLabel(profile),
           ...(profile.tags ?? []),
           binding?.node.name,
+          bindings && !binding ? (profile.proxy_config ? t('Manual proxy') : t('Direct connection')) : null,
           binding?.node.check?.exit_ip,
           binding?.node.check?.city,
         ].some(v => v && v.toLowerCase().includes(q))
@@ -235,7 +249,7 @@ export default function BrowsersWorkspacePage() {
         if (aRun !== bRun) return aRun - bRun
         return a.name.localeCompare(b.name)
       })
-  }, [profiles, activeRunning, statusFilter, groupFilter, tagFilter, search, bindings])
+  }, [profiles, activeRunning, statusFilter, kernelFilter, osFilter, groupFilter, tagFilter, search, bindings, t])
 
   function markBusy(setter: typeof setBusyIds, id: string, on: boolean) {
     setter(prev => { const next = new Set(prev); if (on) next.add(id); else next.delete(id); return next })
@@ -259,7 +273,12 @@ export default function BrowsersWorkspacePage() {
           }
           return
         }
-        toast('ok', t('Browser started'), profile.name)
+        if ('external' in res && res.external) {
+          const kName = res.kernel?.name || profileKernelLabel(profile)
+          toast('ok', t('External kernel window launched'), `${profile.name} · ${kName}`)
+        } else {
+          toast('ok', t('Browser started'), profile.name)
+        }
       }
       await Promise.all([loadLive(), loadProfiles()])
     } catch (err) {
@@ -434,6 +453,10 @@ export default function BrowsersWorkspacePage() {
   const customerActivated = isCustomerMode && Boolean(cloudStatus?.has_token) && isEntitlementActive(cloudStatus?.entitlement_status)
   const customerBlocked = isCustomerMode && Boolean(cloudStatus?.has_token) && isEntitlementBlocked(cloudStatus?.entitlement_status)
   const showCloudPushAction = !isCustomerMode || cloudStatus?.profiles_sync_allowed === true
+  function unboundConnectionLabel(profile: Profile) {
+    if (!bindings) return t('Unknown')
+    return profile.proxy_config ? t('Manual proxy') : t('Direct connection')
+  }
 
   return (
     <div className="flex min-h-full flex-col bg-canvas">
@@ -501,12 +524,35 @@ export default function BrowsersWorkspacePage() {
               aria-label={t('Filter by tag')}
               value={tagFilter}
               onChange={e => setTagFilter(e.target.value)}
-              className="field h-[32px] w-auto max-w-[150px] bg-surface/90 py-0 text-[12px]"
+              className="field h-[32px] w-auto max-w-[140px] bg-surface/90 py-0 text-[12px]"
             >
               <option value="">{t('All tags')}</option>
               {allTags.map(tag => <option key={tag} value={tag}>#{tag}</option>)}
             </select>
           )}
+
+          {/* Kernel & OS Platform Quick Filters */}
+          <select
+            aria-label={t('Filter by kernel')}
+            value={kernelFilter}
+            onChange={e => setKernelFilter(e.target.value as 'all' | KernelFamily)}
+            className="field h-[32px] w-auto bg-surface/90 py-0 text-[12px]"
+          >
+            <option value="all">{t('All kernels')}</option>
+            <option value="chromium">{t('Chromium (Chrome / Edge)')}</option>
+            <option value="firefox">{t('Firefox / Camoufox')}</option>
+          </select>
+
+          <select
+            aria-label={t('Filter by OS platform')}
+            value={osFilter}
+            onChange={e => setOsFilter(e.target.value as 'all' | 'windows' | 'macos')}
+            className="field h-[32px] w-auto bg-surface/90 py-0 text-[12px]"
+          >
+            <option value="all">{t('All platforms')}</option>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+          </select>
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
             {/* Cloud Sync / License Quick Pill */}
@@ -594,6 +640,17 @@ export default function BrowsersWorkspacePage() {
             >
               <Upload size={13} aria-hidden="true" />
               <span className="hidden sm:inline">{t('Import')}</span>
+            </button>
+
+            {/* Batch Create */}
+            <button
+              type="button"
+              onClick={() => setBatchCreateOpen(true)}
+              className="btn btn-default h-[32px] px-2.5 text-[12.5px]"
+              title={t('Batch create multiple isolated browsers')}
+            >
+              <Layers size={13} aria-hidden="true" />
+              <span className="hidden md:inline">{t('Batch create')}</span>
             </button>
 
             {/* Primary CTA: Create Browser on World Map */}
@@ -715,11 +772,11 @@ export default function BrowsersWorkspacePage() {
           <EmptyState
             icon={<Globe2 size={20} />}
             title={t('No isolated browsers yet')}
-            body={t('Create your first isolated browser directly on the world node map with an automatically deduplicated real device fingerprint.')}
+            body={t('Use your local network or choose a proxy node for your first browser.')}
             action={
               <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
                 <Plus size={14} aria-hidden="true" />
-                {t('Create browser on map')}
+                {t('Create browser')}
               </button>
             }
           />
@@ -732,7 +789,7 @@ export default function BrowsersWorkspacePage() {
               <button
                 type="button"
                 className="btn btn-default"
-                onClick={() => { setSearch(''); setGroupFilter(null); setTagFilter(''); setStatusFilter('all') }}
+                onClick={() => { setSearch(''); setGroupFilter(null); setTagFilter(''); setStatusFilter('all'); setKernelFilter('all'); setOsFilter('all') }}
               >
                 {t('Reset filters')}
               </button>
@@ -746,11 +803,13 @@ export default function BrowsersWorkspacePage() {
               const isBusy = busyIds.has(profile.id)
               const isPushing = pushingIds.has(profile.id)
               const isOpeningTerminal = terminalIds.has(profile.id)
-              const binding = bindings[profile.id]
+              const binding = bindings?.[profile.id]
               const canOpenTerminal = isRunning && Boolean(binding) && binding?.runtime?.state !== 'degraded'
               const degraded = isRunning && binding?.runtime?.state === 'degraded'
               const fpHash = profileFingerprintHash(profile)
-              const osName = profile.isolation_summary?.os ?? profile.isolation?.os ?? profile.browser_settings?.os ?? 'macos'
+              const osLabel = profileOsLabel(profile)
+              const kernelFam = profileKernelFamily(profile)
+              const kernelLabel = profileKernelLabel(profile)
               const gpu = shortGpuName(profile.isolation_summary?.gpu ?? profile.fingerprint?.gpu)
               const screen = profile.isolation_summary?.screen ?? profile.fingerprint?.screen ?? profile.browser_settings?.screen ?? '—'
               const policyVer = profile.isolation_summary?.policy_version ?? profile.isolation?.policy_version ?? 'builtin'
@@ -947,7 +1006,7 @@ export default function BrowsersWorkspacePage() {
                       </div>
                     ) : (
                       <div className="flex items-center justify-between gap-2 text-[12px]">
-                        <span className="text-ink-faint">{t('No proxy node bound')}</span>
+                        <span className="font-medium text-ink">{unboundConnectionLabel(profile)}</span>
                         <Link href={`/map/?profile=${encodeURIComponent(profile.id)}`} className="font-medium text-signal hover:underline">
                           {t('Bind on map')}
                         </Link>
@@ -955,21 +1014,30 @@ export default function BrowsersWorkspacePage() {
                     )}
                   </div>
 
-                  {/* Consolidated Hardware & Isolation Spec Box */}
+                  {/* Consolidated Kernel, OS & Hardware Spec Box */}
                   <div
-                    className="mt-2.5 space-y-1 rounded-xl border border-line/75 bg-canvas/45 px-2.5 py-2 text-[11px] text-ink-dim"
-                    title={`${OS_LABELS[osName] ?? osName} · ${screen} · ${gpu} · ${policyVer} · ${tzShort} · ${guardOn ? t('Guard ON') : t('Guard OFF')}`}
+                    className="mt-2.5 space-y-1.5 rounded-xl border border-line/75 bg-canvas/45 px-2.5 py-2 text-[11px] text-ink-dim"
+                    title={`${kernelLabel} · ${osLabel} · ${screen} · ${gpu} · ${policyVer} · ${tzShort} · ${guardOn ? t('Guard ON') : t('Guard OFF')}`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
+                            kernelFam === 'firefox'
+                              ? 'bg-warn-shade text-warn ring-1 ring-warn/25'
+                              : 'bg-signal-shade text-signal ring-1 ring-signal/25'
+                          }`}
+                        >
+                          {kernelLabel}
+                        </span>
+                        <span className="truncate rounded-md bg-surface px-1.5 py-0.2 font-mono text-[10.5px] text-ink ring-1 ring-line">
+                          {osLabel}
+                        </span>
                         {fpHash && (
-                          <span className="shrink-0 rounded bg-surface px-1.5 py-0.2 font-mono text-[10.5px] font-semibold text-ink ring-1 ring-line">
+                          <span className="hidden shrink-0 font-mono text-[10px] text-ink-faint sm:inline">
                             {fpHash}
                           </span>
                         )}
-                        <span className="truncate font-mono text-[11px] text-ink">
-                          {OS_LABELS[osName] ?? osName} · {screen}
-                        </span>
                       </div>
                       <span
                         className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
@@ -981,7 +1049,7 @@ export default function BrowsersWorkspacePage() {
                       </span>
                     </div>
                     <p className="truncate font-mono text-[10.5px] text-ink-faint">
-                      {`${gpu} · ${tzShort} · ${policyVer}`}
+                      {`${screen} · ${gpu} · ${tzShort}`}
                     </p>
                   </div>
 
@@ -1038,6 +1106,16 @@ export default function BrowsersWorkspacePage() {
 
                     {/* Unified Compact Icon Tool Dock */}
                     <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-line bg-canvas/65 p-0.5">
+                      <button
+                        type="button"
+                        className="btn btn-ghost h-[24px] w-[24px] rounded-md p-0"
+                        onClick={() => setEditing(profile)}
+                        title={t('Configure kernel, OS & fingerprint')}
+                        aria-label={t('Edit {name}', { name: profile.name })}
+                      >
+                        <Pencil size={12} aria-hidden="true" />
+                      </button>
+
                       <button
                         type="button"
                         className={`btn btn-ghost h-[24px] w-[24px] rounded-md p-0 ${canOpenTerminal ? 'text-signal hover:bg-signal-shade' : ''}`}
@@ -1099,7 +1177,7 @@ export default function BrowsersWorkspacePage() {
                   <th className="w-9 px-3 py-2.5" />
                   <th className="px-3 py-2.5">{t('Browser')}</th>
                   <th className="px-3 py-2.5">{t('Group & Tags')}</th>
-                  <th className="px-3 py-2.5">{t('Exit node')}</th>
+                  <th className="px-3 py-2.5">{t('Network connection')}</th>
                   <th className="px-3 py-2.5">{t('Fingerprint identity')}</th>
                   <th className="px-4 py-2.5 text-right">{t('Actions')}</th>
                 </tr>
@@ -1109,9 +1187,8 @@ export default function BrowsersWorkspacePage() {
                   const isRunning = activeRunning.has(profile.id)
                   const isInWorkspace = isDesktop && workspaceIds.has(profile.id)
                   const isBusy = busyIds.has(profile.id)
-                  const binding = bindings[profile.id]
+                  const binding = bindings?.[profile.id]
                   const fpHash = profileFingerprintHash(profile)
-                  const osName = profile.isolation_summary?.os ?? profile.isolation?.os ?? profile.browser_settings?.os ?? 'macos'
                   const screen = profile.isolation_summary?.screen ?? profile.fingerprint?.screen ?? '—'
                   const groupLabel = profile.group ? groupNames.get(profile.group) : null
                   return (
@@ -1147,11 +1224,27 @@ export default function BrowsersWorkspacePage() {
                             </span>
                           </Link>
                         ) : (
-                          <Link href={`/map/?profile=${encodeURIComponent(profile.id)}`} className="text-[12px] text-signal hover:underline">{t('Bind on map')}</Link>
+                          <div>
+                            <span className="block text-[12px] font-medium text-ink">{unboundConnectionLabel(profile)}</span>
+                            <Link href={`/map/?profile=${encodeURIComponent(profile.id)}`} className="text-[11px] text-signal hover:underline">{t('Bind on map')}</Link>
+                          </div>
                         )}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11.5px] text-ink-dim">
-                        <span className="font-semibold text-ink">{fpHash ?? '—'}</span> · {OS_LABELS[osName] ?? osName} · {screen}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.2 text-[10px] font-semibold ${
+                              profileKernelFamily(profile) === 'firefox'
+                                ? 'bg-warn-shade text-warn'
+                                : 'bg-signal-shade text-signal'
+                            }`}
+                          >
+                            {profileKernelLabel(profile)}
+                          </span>
+                          <span className="font-medium text-ink">{profileOsLabel(profile)}</span>
+                          <span>· {screen}</span>
+                          {fpHash && <span className="text-[10.5px] text-ink-faint">({fpHash})</span>}
+                        </div>
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="flex justify-end gap-1.5">
@@ -1244,11 +1337,32 @@ export default function BrowsersWorkspacePage() {
         onProceed={proceedAfterDrift}
       />
 
+      {/* Batch Create Profiles Modal */}
+      <BatchCreateModal
+        open={batchCreateOpen}
+        groups={groups}
+        onClose={() => setBatchCreateOpen(false)}
+        onGroupCreated={created => setGroups(prev => [...prev, created])}
+        onCreated={async result => {
+          toast(
+            result.failed.length === 0 ? 'ok' : 'info',
+            t('Batch creation complete'),
+            t('Created {created} of {total} browsers with unique fingerprints.', {
+              created: result.created_count,
+              total: result.total_requested,
+            }),
+          )
+          await Promise.all([loadProfiles(), loadLive()])
+          void refreshProfileDirectory()
+        }}
+      />
+
       {/* Edit Browser Modal */}
       {editing && (
         <EditBrowserModal
           profile={editing}
           groups={groups}
+          isRunning={activeRunning.has(editing.id)}
           onClose={() => setEditing(null)}
           onGroupCreated={created => setGroups(prev => [...prev, created])}
           onSaved={async () => { await loadProfiles(); void refreshProfileDirectory() }}

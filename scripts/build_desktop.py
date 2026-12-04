@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -252,7 +253,11 @@ def resolve_local_auto_version(
             except Exception:
                 pass
 
-    mac_ver = installed_version if installed_version is not None else _read_installed_mac_version(brand_name)
+    mac_ver = (
+        installed_version
+        if installed_version is not None
+        else _read_installed_mac_version(brand_name)
+    )
     if mac_ver:
         candidates.append(mac_ver)
 
@@ -265,18 +270,64 @@ def resolve_local_auto_version(
 
 
 def register_local_update_source(dist_dir: Path, user_data_dir: Path | None = None) -> Path:
-    """Record ``dist/`` inside stable userData so installed apps can compare local dist vs remote."""
+    """Publish a private local feed so installed apps never need to read Desktop/dist."""
     from datetime import UTC, datetime
 
     target_dir = user_data_dir or stable_user_data_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
+    feed_dir = target_dir / "local-builds"
+    feed_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    manifests = sorted(dist_dir.glob(f"{UPDATE_MANIFEST_PREFIX}*.json"))
+    if len(manifests) != 1:
+        raise ValueError("Local update registration requires exactly one platform manifest")
+    manifest = manifests[0]
+    manifest_text = manifest.read_text(encoding="utf-8")
+    payload = json.loads(manifest_text)
+    filename = payload["file"]
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in {".", ".."}
+        or Path(filename).name != filename
+        or "\\" in filename
+        or not VERSION_RE.fullmatch(str(payload.get("version", "")))
+        or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("sha256", "")))
+    ):
+        raise ValueError(f"Invalid local update manifest: {manifest}")
+    source = dist_dir / filename
+    # Versioned directories keep a reader of the previous manifest from
+    # seeing a partially replaced installer while the next build publishes.
+    version_dir = feed_dir / f"{payload['version']}-{payload['sha256']}"
+    version_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=version_dir, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        shutil.copyfile(source, temporary_path)
+        digest = hashlib.sha256()
+        with temporary_path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if (
+            temporary_path.stat().st_size != payload["size"]
+            or digest.hexdigest() != payload["sha256"]
+        ):
+            raise ValueError(f"Installer does not match its manifest: {source}")
+        os.replace(temporary_path, version_dir / filename)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    staged_manifest = version_dir / manifest.name
+    temporary_manifest = version_dir / f".{manifest.name}.tmp.{os.getpid()}"
+    temporary_manifest.write_text(manifest_text, encoding="utf-8")
+    os.replace(temporary_manifest, staged_manifest)
     marker = target_dir / LOCAL_UPDATE_SOURCE_FILE
     tmp_marker = target_dir / f".{LOCAL_UPDATE_SOURCE_FILE}.tmp.{os.getpid()}"
     payload = {
-        "dist_dir": str(dist_dir.resolve()),
+        "dist_dir": str(version_dir.resolve()),
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    tmp_marker.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_marker.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     os.replace(tmp_marker, marker)
     print(f"[update] Registered local dist source: {marker} -> {payload['dist_dir']}")
     return marker

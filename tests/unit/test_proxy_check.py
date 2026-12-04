@@ -207,6 +207,7 @@ def answers(monkeypatch):
 
         def transport(**kwargs):
             client.proxy_url = kwargs.get("proxy")
+            client.trust_env = kwargs.get("trust_env", True)
             return client
 
         monkeypatch.setattr(proxy_check.httpx, "AsyncClient", transport)
@@ -228,6 +229,7 @@ async def test_an_endpoint_that_answers_with_a_page_is_skipped(answers):
     ip, _ = await proxy_check.resolve_exit_ip(None)
 
     assert ip == "203.0.113.7"
+    assert client.trust_env is False
     assert len(client.asked) == 2, "expected the bad answer to fall through to the next endpoint"
 
 

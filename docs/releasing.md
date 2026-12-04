@@ -105,7 +105,7 @@ record; closure does not establish untested macOS or Windows 11 runtime-absence
 combinations. Synchronization remains experimental and opt-in. Production trust
 and signed package acceptance still gate automatic application installation.
 
-## Local unsigned build
+## Local desktop build
 
 ```bash
 uv sync --extra build
@@ -113,7 +113,32 @@ uv run python scripts/build_desktop.py --package
 uv run python scripts/build_desktop.py --checksums-only
 ```
 
-`--package` combines a fresh UI/PyInstaller build and packaging for unsigned local
+Local macOS builds use a Keychain signing certificate and remember its SHA-1
+fingerprint in `.cache/macos-signing-identity.json`. The first build prefers a
+Developer ID Application certificate, then an Apple Development certificate for
+local testing. Later builds reuse that identity, even if another certificate is
+installed. A missing or expired pinned certificate stops the build. To select a
+different certificate deliberately, set `PRISM_MAC_SIGNING_IDENTITY` to its full
+name or SHA-1 fingerprint. Keep the same certificate and bundle identifier across
+updates so macOS can retain Keychain and file-access grants. Switching from old
+ad-hoc builds may require one more authorization.
+
+Apple Development signing is for local testing; public macOS distribution needs
+Developer ID signing and notarization. The existing CI build can still produce
+ad-hoc artifacts when no certificate is available. Locally, ad-hoc builds require
+the explicit setting `PRISM_MAC_SIGNING_IDENTITY=-` and may prompt again after
+each update. An explicit electron-builder `mac.identity` override uses its normal
+signing pipeline instead of the local signing hook.
+
+After a local installer build, the build script verifies and copies the installer
+and update manifest into versioned `local-builds/` directories under the app's
+user data directory (on macOS, `~/Library/Application Support/棱镜浏览器/`). It
+registers this copy as the local update source only after both files are ready.
+Installed macOS apps ignore legacy automatic source markers outside that feed,
+so checking for updates no longer requests access to a Desktop checkout. Explicit
+`PRISM_LOCAL_UPDATE_DIR` overrides still use the requested path.
+
+`--package` combines a fresh UI/PyInstaller build and packaging for local
 checks. The browser binary is intentionally absent; first-run installation uses
 the in-process Camoufox installer so it works in frozen applications too.
 

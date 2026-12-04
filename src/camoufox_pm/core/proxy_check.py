@@ -441,7 +441,9 @@ async def resolve_exit_ip(
         # Registered BEFORE the client: close the pool first, then any stream it
         # never adopted, and finally the optional session-owned SOCKS4 relay.
         stack.push_async_callback(_close_owned_streams, streams)
-        client = await stack.enter_async_context(httpx.AsyncClient(proxy=url, timeout=timeout))
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(proxy=url, timeout=timeout, trust_env=proxy is not None)
+        )
         # Read at call time so the module-level list stays the single default.
         for endpoint in endpoints or IP_ENDPOINTS:
             started = time.monotonic()

@@ -269,7 +269,7 @@ function NetworkMapWorkspace({ initialProfileId, initialSource }: { initialProfi
     try {
       await networkAPI.unbind(selectedProfile.id, selectedBinding.row_version)
       setBindings(current => { const next = { ...current }; delete next[selectedProfile.id]; return next })
-      toast('ok', t('Binding removed'), selectedProfile.name)
+      toast('ok', selectedProfile.proxy_config ? t('Binding removed') : t('Direct connection'), selectedProfile.name)
     } catch (err) {
       toast('error', t('Could not remove the binding'), t(err instanceof Error ? err.message : String(err)))
     }
@@ -613,7 +613,7 @@ function NetworkMapWorkspace({ initialProfileId, initialSource }: { initialProfi
                             <span className={`h-2 w-2 shrink-0 rounded-full ${isRunning ? (runtime?.state === 'degraded' ? 'bg-danger-dot' : 'bg-ok-dot signal-pulse') : 'bg-slate-300'}`} aria-hidden="true" />
                             <span className="truncate font-medium text-ink">{profile.name}</span>
                           </span>
-                          {!binding && <span className="mt-0.5 block text-[11px] text-ink-dim">{t('No node bound')}</span>}
+                          {!binding && <span className="mt-0.5 block text-[11px] text-ink-dim">{profile.proxy_config ? t('Manual proxy') : t('Direct connection')}</span>}
                         </button>
                         {binding && (
                           <button
@@ -678,7 +678,7 @@ function NetworkMapWorkspace({ initialProfileId, initialSource }: { initialProfi
                   <span className="truncate font-semibold text-ink">{selectedProfile.name}</span>
                   <div className="flex shrink-0 gap-1">
                     {selectedBinding?.runtime?.state === 'degraded' && <button type="button" className="btn btn-default h-[24px] px-2 text-[11.5px]" onClick={reconnect}>{t('Reconnect')}</button>}
-                    {selectedBinding && <button type="button" className="btn btn-ghost h-[24px] px-2 text-[11.5px]" onClick={unbind} disabled={activeRunning.has(selectedProfile.id)}>{t('Unbind')}</button>}
+                    {selectedBinding && <button type="button" className="btn btn-ghost h-[24px] px-2 text-[11.5px]" onClick={unbind} disabled={activeRunning.has(selectedProfile.id)}>{selectedProfile.proxy_config ? t('Unbind') : t('Switch to direct connection')}</button>}
                   </div>
                 </div>
                 {selectedBinding ? (

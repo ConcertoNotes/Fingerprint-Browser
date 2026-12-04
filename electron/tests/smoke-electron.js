@@ -1,24 +1,24 @@
 "use strict";
 
 /**
- * Live Electron 35 Chromium verification harness.
- * Verifies real process-level anti-leak switches, fail-closed DNS, authenticated
+ * Live verification of the installed Electron / Chromium runtime.
+ * Verifies local direct browsing alongside fail-closed, authenticated
  * HTTP proxy tunneling, per-partition cookie isolation, CDP timezone/locale/UA/CH,
  * deterministic Canvas/WebGL/WebRTC spoofing, and zero prismDesktop leak to guest views.
  */
 const assert = require("node:assert/strict");
 const http = require("node:http");
-const os = require("node:os");
 const path = require("node:path");
-const fs = require("node:fs");
 const { app, BrowserWindow, WebContentsView, session } = require("electron");
+const { WorkspaceManager } = require("../workspace-manager");
 const {
   buildChromeIdentity,
   configureSessionIdentity,
   attachFingerprintToWebContents,
 } = require("../fingerprint-cdp");
 
-const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "prism-electron-smoke-"));
+const tmpUserData = process.env.PRISM_SMOKE_USER_DATA;
+if (!tmpUserData) throw new Error("Run this fixture with npm run test:electron (isolated data and cleanup).");
 app.setPath("userData", tmpUserData);
 
 // Apply exact production anti-leak switches BEFORE app.whenReady()
@@ -28,7 +28,7 @@ app.commandLine.appendSwitch(
   "disable-features",
   "AsyncDns,DnsOverHttps,WebRtcHideLocalIpsWithMdns"
 );
-app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
+app.commandLine.appendSwitch("blink-settings", "dnsPrefetchingEnabled=false");
 
 function startMockAuthProxy(expectedUser, expectedPass) {
   const capturedRequests = [];
@@ -79,6 +79,65 @@ function startMockAuthProxy(expectedUser, expectedPass) {
   });
 }
 
+async function verifyNetworkRoutes(win, proxyInfo) {
+  const originRequests = [];
+  const origin = http.createServer((req, res) => {
+    originRequests.push(req.url);
+    res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+    res.end("<title>Local network origin</title>");
+  });
+  await new Promise((resolve) => origin.listen(0, "127.0.0.1", resolve));
+  const url = `http://localhost:${origin.address().port}`;
+  let proxy = { port: proxyInfo.port, username: "prism-u", password: "prism-p" };
+  const mgr = new WorkspaceManager({
+    mainWindow: win,
+    userDataDir: tmpUserData,
+    sessionModule: session,
+    WebContentsViewClass: WebContentsView,
+    sidecar: {
+      async prepareProfileSession(id) {
+        return { ok: true, data: { proxy: id === "node" ? proxy : null, isolation: {} } };
+      },
+      async releaseProfileSession() {},
+    },
+  });
+  async function openBrowser(id) {
+    const opened = await mgr.openProfile(id);
+    assert.ok(opened.ok, opened.message);
+    return mgr.workspaces.get(id).tabs.get(opened.workspace.activeTabId).view.webContents;
+  }
+  try {
+    const directTab = await openBrowser("direct");
+    const nodeTab = await openBrowser("node");
+    await directTab.loadURL(`${url}/direct`);
+    assert.equal(directTab.getTitle(), "Local network origin");
+    await nodeTab.loadURL(`${url}/node`);
+    assert.equal(nodeTab.getTitle(), "Prism Probe");
+    assert.ok(proxyInfo.capturedRequests.some(req => req.url === `${url}/node`));
+    assert.ok(!originRequests.includes("/node"));
+
+    // Break the node while both windows are open. Only the direct one can reach the origin.
+    const closed = new Promise(resolve => proxyInfo.server.close(resolve));
+    proxyInfo.server.closeAllConnections();
+    await closed;
+    await assert.rejects(nodeTab.loadURL(`${url}/node-offline`));
+    assert.ok(!originRequests.includes("/node-offline"));
+    await directTab.loadURL(`${url}/direct-still-online`);
+    assert.ok(originRequests.includes("/direct-still-online"));
+
+    await mgr.closeProfile("node");
+    proxy = null;
+    const reopened = await openBrowser("node");
+    await reopened.loadURL(`${url}/switched-to-direct`);
+    assert.equal(reopened.getTitle(), "Local network origin");
+    assert.ok(originRequests.includes("/switched-to-direct"));
+  } finally {
+    await mgr.closeAll();
+    origin.close();
+    origin.closeAllConnections();
+  }
+}
+
 async function probeGuestProfile(win, proxyInfo, profileId, seeds) {
   const ses = session.fromPartition(`persist:prism_${profileId}`);
   await ses.setProxy({
@@ -89,6 +148,8 @@ async function probeGuestProfile(win, proxyInfo, profileId, seeds) {
   const identity = buildChromeIdentity(
     {
       os: "macos",
+      // Legacy saved profiles must not make the live engine claim a different version.
+      kernel_version: 999,
       timezone: "America/Los_Angeles",
       languages: ["en-US", "en"],
       webrtc_policy: "block",
@@ -152,7 +213,10 @@ async function probeGuestProfile(win, proxyInfo, profileId, seeds) {
     const glVendor = gl && dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null;
     const glRenderer = gl && dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null;
 
+    const cookieBefore = document.cookie;
+    const storageBefore = localStorage.getItem("profile_marker");
     document.cookie = "profile_marker=${profileId}; path=/";
+    localStorage.setItem("profile_marker", "${profileId}");
 
     return {
       ua: navigator.userAgent,
@@ -182,9 +246,13 @@ async function probeGuestProfile(win, proxyInfo, profileId, seeds) {
       hasPrismDesktop: typeof window.prismDesktop !== "undefined",
       brands: navigator.userAgentData ? navigator.userAgentData.brands : [],
       cookie: document.cookie,
+      cookieBefore,
+      storageBefore,
     };
   })()`);
 
+  const { inspectRuntimeFingerprint } = require("../runtime-inspection");
+  result.inspection = await inspectRuntimeFingerprint(wc, identity);
   win.contentView.removeChildView(view);
   wc.debugger.detach();
   wc.close();
@@ -206,20 +274,7 @@ app.whenReady().then(async () => {
   });
 
   try {
-    // 1. Verify fail-closed DNS without proxy blocks remote resolution (ERR_NAME_NOT_RESOLVED = -105)
-    const directSes = session.fromPartition("persist:prism_direct_test");
-    await directSes.setProxy({ mode: "direct" });
-    const directView = new WebContentsView({
-      webPreferences: { session: directSes, sandbox: true, contextIsolation: true },
-    });
-    const dnsFail = await new Promise((resolve) => {
-      directView.webContents.once("did-fail-load", (_e, code, desc) => resolve({ code, desc }));
-      directView.webContents.loadURL("http://should-never-resolve.example.invalid/").catch(() => {});
-    });
-    assert.equal(dnsFail.code, -105, `Expected ERR_NAME_NOT_RESOLVED (-105), got ${JSON.stringify(dnsFail)}`);
-    directView.webContents.close();
-
-    // 2. Verify proxied profile A (run twice to verify deterministic Canvas across restarts!)
+    // Verify proxied profile A (run twice to verify deterministic Canvas across restarts!)
     const resA1 = await probeGuestProfile(win, proxyInfo, "smoke_a", {
       canvas: "seed-A-canvas",
       audio: "seed-A-audio",
@@ -239,6 +294,12 @@ app.whenReady().then(async () => {
 
     // Assertions on real Chromium behavior
     assert.ok(!/Electron|Prism/i.test(resA1.ua), `UA leaked Electron/Prism: ${resA1.ua}`);
+    const realMajor = process.versions.chrome.split(".")[0];
+    assert.ok(resA1.ua.includes(`Chrome/${realMajor}.0.0.0`), resA1.ua);
+    assert.ok(!resA1.ua.includes("Chrome/999."), resA1.ua);
+    for (const brand of resA1.brands.filter(b => b.brand === "Chromium" || b.brand === "Google Chrome")) {
+      assert.equal(brand.version, realMajor);
+    }
     assert.equal(resA1.platform, "MacIntel");
     assert.equal(resA1.webdriver, undefined);
     assert.equal(resA1.getBatteryType, "undefined");
@@ -254,6 +315,11 @@ app.whenReady().then(async () => {
     assert.equal(resA1.screen.width, 1512);
     assert.equal(resA1.screen.height, 982);
     assert.equal(resA1.hasPrismDesktop, false);
+    assert.equal(resA1.inspection.debuggerAttached, true);
+    for (const check of resA1.inspection.checks) {
+      if (check.key.startsWith("webgl") && resA1.glVendor === null) continue;
+      assert.equal(check.status, "match", `${check.key}: expected ${check.expected}, observed ${check.observed}`);
+    }
     if (resA1.glVendor !== null) {
       assert.equal(resA1.glVendor, "Google Inc. (Apple)");
       assert.equal(
@@ -269,6 +335,12 @@ app.whenReady().then(async () => {
 
     // Partition cookie isolation
     assert.ok(resA2.cookie.includes("profile_marker=smoke_a"));
+    assert.ok(!resA1.cookieBefore.includes("profile_marker="));
+    assert.ok(resA2.cookieBefore.includes("profile_marker=smoke_a"), "Reopening must reuse existing cookies before any write");
+    assert.equal(resA1.storageBefore, null);
+    assert.equal(resA2.storageBefore, "smoke_a", "Reopening must reuse local storage");
+    assert.equal(resB.storageBefore, null, "Another profile must have separate local storage");
+    assert.ok(!resB.cookieBefore.includes("profile_marker="));
     assert.ok(!resB.cookie.includes("profile_marker=smoke_a"), `Cookie leaked across partitions: ${resB.cookie}`);
     assert.ok(resB.cookie.includes("profile_marker=smoke_b"));
 
@@ -347,18 +419,18 @@ app.whenReady().then(async () => {
     );
     assert.equal(shellBridge, true, "Main shell must expose window.prismDesktop");
 
+    await verifyNetworkRoutes(win, proxyInfo);
+
     process.stdout.write(
       `ELECTRON_SMOKE_PASS chrome=${process.versions.chrome} electron=${process.versions.electron} requests=${proxyInfo.capturedRequests.length} glVendor=${resA1.glVendor}\n`
     );
     proxyInfo.server.close();
     win.destroy();
-    fs.rmSync(tmpUserData, { recursive: true, force: true });
     app.exit(0);
   } catch (err) {
     process.stderr.write(`ELECTRON_SMOKE_FAIL: ${err && err.stack ? err.stack : err}\n`);
     proxyInfo.server.close();
     win.destroy();
-    fs.rmSync(tmpUserData, { recursive: true, force: true });
     app.exit(1);
   }
 });

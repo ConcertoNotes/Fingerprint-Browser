@@ -121,16 +121,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       if (bridge) {
         const result = await bridge.openProfile(profileId, opts)
         if (result.ok) {
-          setWorkspaces(prev => {
-            const exists = prev.some(ws => ws.profileId === result.workspace.profileId)
-            return exists
-              ? prev.map(ws => (ws.profileId === result.workspace.profileId ? result.workspace : ws))
-              : [...prev, result.workspace]
-          })
-          await bridge.activateProfile(profileId)
-          setActiveWorkspaceId(profileId)
-          emitStatusRefresh()
-          void refreshProfileDirectory()
+          if ('external' in result && result.external) {
+            emitStatusRefresh()
+            void refreshProfileDirectory()
+            return result
+          }
+          if ('workspace' in result && result.workspace) {
+            const ws = result.workspace
+            setWorkspaces(prev => {
+              const exists = prev.some(item => item.profileId === ws.profileId)
+              return exists
+                ? prev.map(item => (item.profileId === ws.profileId ? ws : item))
+                : [...prev, ws]
+            })
+            await bridge.activateProfile(profileId)
+            setActiveWorkspaceId(profileId)
+            emitStatusRefresh()
+            void refreshProfileDirectory()
+          }
         }
         return result
       }

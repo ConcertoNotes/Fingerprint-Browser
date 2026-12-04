@@ -4,26 +4,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Check,
-  ChevronDown,
-  ChevronUp,
-  Cpu,
   Globe2,
   List,
   LoaderCircle,
   Lock,
-  Monitor,
   Play,
   Plus,
-  RefreshCw,
   Rss,
   Search,
   Server,
-  ShieldCheck,
-  Sparkles,
   TriangleAlert,
   X,
 } from 'lucide-react'
 
+import {
+  buildIsolationInputFromDraft,
+  createDefaultFingerprintDraft,
+  FingerprintStudio,
+  type FingerprintDraft,
+} from '@/components/fingerprint-studio'
 import { useI18n } from '@/components/i18n-provider'
 import { WorldMap } from '@/components/network/world-map'
 import { useToast } from '@/components/toast'
@@ -31,19 +30,10 @@ import { useWorkspace } from '@/components/workspace-provider'
 import {
   ApiRequestError,
   groupsAPI,
-  guessHostOs,
-  OS_LABELS,
   profilesAPI,
-  shortGpuName,
-  type CanvasPolicy,
   type Group,
-  type IsolationOs,
   type IsolationPreview,
-  type IsolationTier,
-  type LocaleMode,
   type Profile,
-  type TimezoneMode,
-  type WebRtcPolicy,
 } from '@/lib/api'
 import { acquireViewportOverlay } from '@/lib/desktop-bridge'
 import {
@@ -68,12 +58,6 @@ export interface CreateBrowserModalProps {
   onGroupCreated?: (group: Group) => void
   initialNodeId?: string | null
 }
-
-const OS_CHOICES: { value: IsolationOs; label: string }[] = [
-  { value: 'macos', label: 'macOS' },
-  { value: 'windows', label: 'Windows' },
-  { value: 'linux', label: 'Linux' },
-]
 
 export function CreateBrowserModal(props: CreateBrowserModalProps) {
   if (!props.open) return null
@@ -100,6 +84,7 @@ function CreateBrowserModalContent({
   const [source, setSource] = useState<string>('all')
   const [search, setSearch] = useState('')
   const [health, setHealth] = useState<'all' | 'ok'>('all')
+  const [useNode, setUseNode] = useState(Boolean(initialNodeId))
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(initialNodeId)
   const [focusToken, setFocusToken] = useState(0)
@@ -123,19 +108,10 @@ function CreateBrowserModalContent({
   const [tagsText, setTagsText] = useState('')
   const [notes, setNotes] = useState('')
 
-  // Fixed-optimization isolation state (defaults match Requirement #7)
-  const [os, setOs] = useState<IsolationOs>(() => guessHostOs())
-  const [tier, setTier] = useState<IsolationTier>('strict')
-  const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>('block')
-  const [canvasPolicy, setCanvasPolicy] = useState<CanvasPolicy>('stable_hardware')
-  const [timezoneMode, setTimezoneMode] = useState<TimezoneMode>('fixed')
-  const [localeMode, setLocaleMode] = useState<LocaleMode>('fixed')
-  const [installWebrtcGuard, setInstallWebrtcGuard] = useState(true)
+  // AdsPower-style multi-kernel & full fingerprint studio state
   const [ipDriftGuard, setIpDriftGuard] = useState(true)
-  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [fpDraft, setFpDraft] = useState<FingerprintDraft>(() => createDefaultFingerprintDraft())
   const [preview, setPreview] = useState<IsolationPreview | null>(null)
-  const [loadingPreview, setLoadingPreview] = useState(true)
-  const [previewError, setPreviewError] = useState<string | null>(null)
 
   // Submission state
   const [submitting, setSubmitting] = useState<'create' | 'launch' | null>(null)
@@ -163,25 +139,9 @@ function CreateBrowserModalContent({
     }
   }, [])
 
-  const fetchPreview = useCallback(async (nextOs: IsolationOs, nextTier: IsolationTier, excludePresetId?: string | null) => {
-    setLoadingPreview(true)
-    setPreviewError(null)
-    try {
-      const data = await profilesAPI.isolationPreview({
-        os: nextOs,
-        tier: nextTier,
-        exclude_preset_id: excludePresetId ?? undefined,
-      })
-      setPreview(data)
-    } catch (err) {
-      setPreviewError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setLoadingPreview(false)
-    }
-  }, [])
-
-  // Hydrate map & initial isolation preview once when modal mounts
+  // Direct creation does not depend on the node catalog or routing engine.
   useEffect(() => {
+    if (!useNode) return
     let active = true
     Promise.all([
       networkAPI.map(),
@@ -199,19 +159,17 @@ function CreateBrowserModalContent({
       .catch(() => { /* Keep UI usable even if network subsystem is not configured yet. */ })
       .finally(() => { if (active) setLoadingMap(false) })
 
-    profilesAPI
-      .isolationPreview({ os, tier })
-      .then(data => { if (active) setPreview(data) })
-      .catch(err => { if (active) setPreviewError(err instanceof Error ? err.message : String(err)) })
-      .finally(() => { if (active) setLoadingPreview(false) })
-
-    networkAPI.currentJob().then(current => { if (active && current) { setJob(current); pollJob(current.id) } }).catch(() => {})
+    networkAPI.currentJob().then(current => {
+      if (!active) return
+      setJob(current)
+      if (current) pollJob(current.id)
+    }).catch(() => {})
     return () => {
       active = false
       if (jobTimer.current) clearTimeout(jobTimer.current)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [useNode])
 
   // Hide any active native embedded browser viewport while this split-pane modal is open
   useEffect(() => acquireViewportOverlay(), [])
@@ -396,6 +354,10 @@ function CreateBrowserModalContent({
       setSubmitError(t('Please enter a browser name.'))
       return
     }
+    if (useNode && !selectedNodeId) {
+      setSubmitError(t('Choose a proxy node to continue.'))
+      return
+    }
     setSubmitting(launchNow ? 'launch' : 'create')
     setSubmitError(null)
     try {
@@ -409,20 +371,9 @@ function CreateBrowserModalContent({
         group: group || null,
         tags,
         notes: notes.trim() || null,
-        node_id: selectedNodeId || null,
+        node_id: useNode ? selectedNodeId : null,
         ip_drift_guard: ipDriftGuard,
-        isolation: {
-          os,
-          tier,
-          preset_id: preview?.isolation.preset_id ?? preview?.summary.preset_id ?? null,
-          webrtc_policy: webrtcPolicy,
-          canvas_policy: canvasPolicy,
-          locale_mode: localeMode,
-          languages: localeMode === 'fixed' ? ['en-US', 'en'] : (preview?.isolation.languages ?? ['en-US', 'en']),
-          timezone_mode: timezoneMode,
-          timezone: timezoneMode === 'fixed' ? 'America/Los_Angeles' : null,
-          install_webrtc_guard: installWebrtcGuard,
-        },
+        isolation: buildIsolationInputFromDraft(fpDraft, preview),
       })
 
       void refreshProfileDirectory()
@@ -458,8 +409,8 @@ function CreateBrowserModalContent({
   }
 
   const jobActive = Boolean(job && (job.state === 'queued' || job.state === 'running'))
+  const canSubmit = submitting === null && Boolean(name.trim()) && (!useNode || Boolean(selectedNodeId))
   const totalNodes = map?.total_nodes ?? Object.keys(nodes).length
-  const summary = preview?.summary
   const purityScore = selectedNode?.intel?.composite?.purity_score ?? selectedFeature?.purity_score ?? null
   const pTone = purityTone(purityScore)
 
@@ -475,7 +426,7 @@ function CreateBrowserModalContent({
         role="dialog"
         aria-modal="true"
         aria-label={t('Create isolated browser')}
-        className="dialog-in modal-sheet flex h-[84vh] min-h-[560px] w-[calc(100vw-32px)] max-w-[1160px] flex-col overflow-hidden rounded-2xl"
+        className={`dialog-in modal-sheet flex h-[88vh] w-[calc(100vw-32px)] flex-col overflow-hidden rounded-2xl ${useNode ? 'max-w-[1260px]' : 'max-w-[660px]'}`}
       >
         <div className="prism-hairline h-[1.5px] w-full shrink-0 opacity-80" aria-hidden="true" />
         {/* Top Modal Header */}
@@ -488,9 +439,6 @@ function CreateBrowserModalContent({
               <h2 className="text-[14.5px] font-semibold tracking-tight text-ink">
                 {t('Create isolated browser')}
               </h2>
-              <p className="truncate text-[12px] text-ink-dim">
-                {t('Pick an exit node on the world map, auto-assign a deduplicated real device, and launch in one step.')}
-              </p>
             </div>
           </div>
           <button
@@ -503,12 +451,29 @@ function CreateBrowserModalContent({
           </button>
         </header>
 
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line bg-surface px-5 py-2.5">
+          <label htmlFor="create-browser-network" className="text-[12px] font-medium text-ink">
+            {t('Network connection')}
+          </label>
+          <select
+            id="create-browser-network"
+            className="field h-[30px] w-auto py-0 text-[12px]"
+            value={useNode ? 'node' : 'direct'}
+            disabled={submitting !== null}
+            onChange={event => { setUseNode(event.target.value === 'node'); setSubmitError(null) }}
+          >
+            <option value="direct">{t('Direct connection')}</option>
+            <option value="node">{t('Proxy node')}</option>
+          </select>
+          {!useNode && <p className="text-[12px] text-ink-dim">{t('Uses your system proxy and VPN settings. Websites see the IP of the selected route.')}</p>}
+        </div>
+
         {/* Split Pane Body */}
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-          {/* LEFT PANE (~64%): Embedded WorldMap Picker */}
-          <section
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row">
+          {/* LEFT PANE (~54%): Embedded WorldMap Picker */}
+          {useNode && <section
             aria-label={t('World node selector')}
-            className="relative flex min-h-[300px] flex-1 flex-col border-b border-line bg-canvas lg:w-[64%] lg:flex-none lg:border-b-0 lg:border-r"
+            className="relative flex min-h-[300px] flex-1 flex-col border-b border-line bg-canvas lg:w-[54%] lg:flex-none lg:border-b-0 lg:border-r"
           >
             {/* Floating Filter Bar */}
             {totalNodes > 0 && (
@@ -688,9 +653,6 @@ function CreateBrowserModalContent({
                     )}
 
                     {quickError && <p className="mt-2 text-[12px] text-danger" role="alert">{quickError}</p>}
-                    <p className="mt-3 text-center text-[11px] text-ink-faint">
-                      {t('You can also create the browser now and bind a node later from the Node map.')}
-                    </p>
                   </div>
                 </div>
               )}
@@ -766,13 +728,13 @@ function CreateBrowserModalContent({
                 </div>
               )}
             </div>
-          </section>
+          </section>}
 
-          {/* RIGHT PANE (~36%): Selected Node + Browser Form + Fixed-Optimization Isolation Card */}
-          <aside className="flex min-h-0 flex-1 flex-col bg-surface lg:w-[36%] lg:flex-none">
+          {/* RIGHT PANE (~46%): Selected Node + Browser Form + AdsPower Fingerprint Studio */}
+          <aside className={`flex min-h-0 flex-1 flex-col bg-surface ${useNode ? 'lg:w-[46%] lg:flex-none' : ''}`}>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
               {/* 1. Selected IP Node Preview Card */}
-              <section aria-label={t('Selected IP node')}>
+              {useNode && <section aria-label={t('Selected IP node')}>
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-[11px] font-semibold tracking-wide text-ink-faint">{t('Selected IP node')}</span>
                   {selectedNodeId && (
@@ -846,10 +808,10 @@ function CreateBrowserModalContent({
                 ) : (
                   <div className="rounded-xl border border-dashed border-line-strong bg-sidebar/60 px-3.5 py-3 text-center">
                     <p className="text-[12px] font-medium text-ink-dim">{t('Click any pin on the map to bind an isolated exit IP')}</p>
-                    <p className="mt-0.5 text-[11px] text-ink-faint">{t('Optional — you can also bind or switch nodes later.')}</p>
+                    <p className="mt-0.5 text-[11px] text-ink-faint">{t('You can also choose a node from the node list.')}</p>
                   </div>
                 )}
-              </section>
+              </section>}
 
               {/* 2. Browser Details */}
               <section aria-label={t('Browser details')} className="space-y-3">
@@ -934,214 +896,25 @@ function CreateBrowserModalContent({
                 </div>
               </section>
 
-              {/* 3. Fixed-Optimization Isolation Card */}
-              <section aria-label={t('Fixed-optimization isolation')} className="rounded-xl border border-line bg-canvas/65 p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck size={14} className="text-ok" aria-hidden="true" />
-                    <span className="text-[12px] font-semibold text-ink">{t('Fixed-optimization fingerprint')}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-signal transition-colors hover:bg-signal-shade"
-                    disabled={loadingPreview}
-                    onClick={() => fetchPreview(os, tier, preview?.isolation.preset_id ?? preview?.summary.preset_id ?? null)}
-                  >
-                    <RefreshCw size={11} className={loadingPreview ? 'animate-spin' : ''} aria-hidden="true" />
-                    {t('Switch real device')}
-                  </button>
-                </div>
+              {/* 3. AdsPower-Style Multi-Kernel & Fingerprint Studio */}
+              <FingerprintStudio
+                draft={fpDraft}
+                onChange={setFpDraft}
+                mode="create"
+                defaultAdvancedOpen={false}
+                onPreviewChange={setPreview}
+              />
 
-                {/* OS + Tier Selectors */}
-                <div className="mt-2.5 grid grid-cols-2 gap-2">
-                  <div>
-                    <span className="mb-1 block text-[10.5px] font-medium text-ink-faint">{t('Operating system')}</span>
-                    <div className="grid grid-cols-3 rounded-lg border border-line bg-surface p-0.5 text-[11px]">
-                      {OS_CHOICES.map(choice => (
-                        <button
-                          key={choice.value}
-                          type="button"
-                          onClick={() => { setOs(choice.value); void fetchPreview(choice.value, tier) }}
-                          className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
-                            os === choice.value ? 'bg-signal text-white' : 'text-ink-dim hover:text-ink'
-                          }`}
-                        >
-                          {choice.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <span className="mb-1 block text-[10.5px] font-medium text-ink-faint">{t('Isolation tier')}</span>
-                    <div className="grid grid-cols-2 rounded-lg border border-line bg-surface p-0.5 text-[11px]">
-                      {(['strict', 'standard'] as IsolationTier[]).map(choice => (
-                        <button
-                          key={choice}
-                          type="button"
-                          onClick={() => { setTier(choice); void fetchPreview(os, choice) }}
-                          className={`cursor-pointer rounded-md py-1 font-medium transition-colors ${
-                            tier === choice ? 'bg-signal text-white' : 'text-ink-dim hover:text-ink'
-                          }`}
-                        >
-                          {choice === 'strict' ? t('Strict') : t('Standard')}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Auto-Assigned Deduplicated Hardware Preview */}
-                <div className="mt-2.5 rounded-lg border border-line bg-surface p-2.5">
-                  {loadingPreview && !preview ? (
-                    <div className="flex items-center gap-2 py-2 text-[12px] text-ink-dim">
-                      <LoaderCircle size={13} className="animate-spin text-signal" aria-hidden="true" />
-                      {t('Allocating unique real device…')}
-                    </div>
-                  ) : previewError ? (
-                    <p className="text-[11.5px] text-danger">{t(previewError)}</p>
-                  ) : summary ? (
-                    <>
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="rounded-md bg-sidebar px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink ring-1 ring-line">
-                            {summary.fingerprint_hash}
-                          </span>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-ok-shade px-2 py-0.5 text-[10.5px] font-medium text-ok">
-                            <Sparkles size={10} aria-hidden="true" />
-                            {t('Deduplicated')}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[10.5px] text-ink-faint">
-                          {preview?.policy_version ?? summary.policy_version}
-                        </span>
-                      </div>
-                      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11.5px] text-ink-dim">
-                        <span className="flex items-center gap-1.5 truncate">
-                          <Monitor size={11} className="shrink-0 text-ink-faint" aria-hidden="true" />
-                          <span className="font-mono text-ink">{summary.screen ?? '1440×900'}</span>
-                        </span>
-                        <span className="flex items-center gap-1.5 truncate">
-                          <Cpu size={11} className="shrink-0 text-ink-faint" aria-hidden="true" />
-                          <span className="font-mono text-ink">
-                            {summary.hardware_concurrency ? t('{count} cores', { count: summary.hardware_concurrency }) : '—'}
-                          </span>
-                        </span>
-                        <span className="col-span-2 truncate font-mono text-[11px] text-ink-dim" title={summary.gpu ?? undefined}>
-                          {OS_LABELS[summary.os] ?? summary.os} · {shortGpuName(summary.gpu)}
-                        </span>
-                      </div>
-                    </>
-                  ) : null}
-                </div>
-
-                {/* Fixed Security Defaults Pills (Requirement #7) */}
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  <span className="pill bg-surface text-[10.5px] text-ink-dim">
-                    <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden="true" />
-                    {timezoneMode === 'fixed' ? t('LA timezone (America/Los_Angeles)') : t('Timezone follows exit IP')}
-                  </span>
-                  <span className="pill bg-surface text-[10.5px] text-ink-dim">
-                    <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden="true" />
-                    {localeMode === 'fixed' ? t('English (en-US)') : t('Language follows exit IP')}
-                  </span>
-                  <span className={`pill text-[10.5px] ${installWebrtcGuard ? 'border-ok/25 bg-ok-shade/70 text-ok' : 'bg-surface text-ink-faint'}`}>
-                    <span className={`h-1.5 w-1.5 rounded-full ${installWebrtcGuard ? 'bg-ok-dot' : 'bg-slate-300'}`} aria-hidden="true" />
-                    {installWebrtcGuard ? t('WebRTC/DNS guard active') : t('WebRTC/DNS guard off')}
-                  </span>
-                  <span className="pill border-ok/25 bg-ok-shade/70 text-[10.5px] text-ok">
-                    <span className="h-1.5 w-1.5 rounded-full bg-ok-dot" aria-hidden="true" />
-                    {t('Full-traffic fail-closed tunnel')}
-                  </span>
-                </div>
-
-                {/* Exit IP Drift Guard Toggle (default ON) */}
-                <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-[11.5px] text-ink">
-                  <input
-                    type="checkbox"
-                    checked={ipDriftGuard}
-                    onChange={e => setIpDriftGuard(e.target.checked)}
-                    className="accent-signal"
-                  />
-                  <span>{t('Exit IP drift guard (block launch if exit IP or country changes)')}</span>
-                </label>
-
-                {/* Collapsible Advanced Tweaks */}
-                <button
-                  type="button"
-                  onClick={() => setAdvancedOpen(v => !v)}
-                  className="mt-2.5 flex w-full cursor-pointer items-center justify-between text-[11.5px] font-medium text-ink-dim hover:text-ink"
-                >
-                  <span>{t('Fine-tune isolation policy')}</span>
-                  {advancedOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                </button>
-
-                {advancedOpen && (
-                  <div className="mt-2.5 space-y-2.5 border-t border-line pt-2.5 text-[12px]">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="field-label" htmlFor="iso-webrtc">{t('WebRTC policy')}</label>
-                        <select
-                          id="iso-webrtc"
-                          className="field h-[28px] py-0 text-[12px]"
-                          value={webrtcPolicy}
-                          onChange={e => setWebrtcPolicy(e.target.value as WebRtcPolicy)}
-                        >
-                          <option value="block">{t('Block completely')}</option>
-                          <option value="spoof_exit">{t('Spoof as exit IP')}</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="field-label" htmlFor="iso-canvas">{t('Canvas protection')}</label>
-                        <select
-                          id="iso-canvas"
-                          className="field h-[28px] py-0 text-[12px]"
-                          value={canvasPolicy}
-                          onChange={e => setCanvasPolicy(e.target.value as CanvasPolicy)}
-                        >
-                          <option value="stable_hardware">{t('Stable hardware')}</option>
-                          <option value="session_noise">{t('Session noise')}</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="field-label" htmlFor="iso-tz">{t('Timezone mode')}</label>
-                        <select
-                          id="iso-tz"
-                          className="field h-[28px] py-0 text-[12px]"
-                          value={timezoneMode}
-                          onChange={e => setTimezoneMode(e.target.value as TimezoneMode)}
-                        >
-                          <option value="fixed">{t('Fixed (Los Angeles)')}</option>
-                          <option value="follow_exit">{t('Follow exit IP')}</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="field-label" htmlFor="iso-lang">{t('Language mode')}</label>
-                        <select
-                          id="iso-lang"
-                          className="field h-[28px] py-0 text-[12px]"
-                          value={localeMode}
-                          onChange={e => setLocaleMode(e.target.value as LocaleMode)}
-                        >
-                          <option value="fixed">{t('Fixed (en-US)')}</option>
-                          <option value="follow_exit">{t('Follow exit IP')}</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink">
-                      <input
-                        type="checkbox"
-                        checked={installWebrtcGuard}
-                        onChange={e => setInstallWebrtcGuard(e.target.checked)}
-                      />
-                      <span>{t('Install built-in WebRTC & DNS leak guard extension')}</span>
-                    </label>
-                  </div>
-                )}
-              </section>
+              {/* Exit IP Drift Guard Toggle (default ON) */}
+              {useNode && <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-canvas/65 px-3 py-2.5 text-[11.5px] text-ink">
+                <input
+                  type="checkbox"
+                  checked={ipDriftGuard}
+                  onChange={e => setIpDriftGuard(e.target.checked)}
+                  className="accent-signal"
+                />
+                <span>{t('Exit IP drift guard (block launch if exit IP or country changes)')}</span>
+              </label>}
             </div>
 
             {/* Sticky Right-Pane Footer Actions */}
@@ -1153,7 +926,7 @@ function CreateBrowserModalContent({
                 <button
                   type="button"
                   className="btn btn-default flex-1"
-                  disabled={submitting !== null || !name.trim()}
+                  disabled={!canSubmit}
                   onClick={() => handleSubmit(false)}
                 >
                   {submitting === 'create' ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
@@ -1162,7 +935,7 @@ function CreateBrowserModalContent({
                 <button
                   type="button"
                   className="btn btn-primary flex-[1.2]"
-                  disabled={submitting !== null || !name.trim()}
+                  disabled={!canSubmit}
                   onClick={() => handleSubmit(true)}
                 >
                   {submitting === 'launch' ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}

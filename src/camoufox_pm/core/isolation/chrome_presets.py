@@ -13,10 +13,16 @@ import secrets
 from typing import Any, Literal
 
 OSName = Literal["macos", "windows", "linux"]
+KernelFamily = Literal["chromium", "firefox"]
+KernelBrand = Literal["chrome", "edge", "firefox", "camoufox"]
 
 DEFAULT_CHROME_MAJOR = 136
+DEFAULT_FIREFOX_MAJOR = 136
+SUPPORTED_CHROME_MAJORS: tuple[int, ...] = (128, 130, 132, 134, 135, 136)
+SUPPORTED_FIREFOX_MAJORS: tuple[int, ...] = (128, 132, 135, 136, 138, 156, 158)
 
 _CHROME_MAJOR_RE = re.compile(r"Chrome/(\d+)")
+_EDGE_MAJOR_RE = re.compile(r"Edg/(\d+)")
 _FIREFOX_MAJOR_RE = re.compile(r"(?:Firefox/|rv:)(\d+)")
 
 _MACOS_FONTS: tuple[str, ...] = (
@@ -114,6 +120,174 @@ def build_chrome_user_agent(os_name: str, chrome_major: int = DEFAULT_CHROME_MAJ
         "Mozilla/5.0 (X11; Linux x86_64) "
         f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
     )
+
+
+def build_edge_user_agent(os_name: str, chrome_major: int = DEFAULT_CHROME_MAJOR) -> str:
+    """Return a clean desktop Microsoft Edge (Chromium) User-Agent string."""
+    return f"{build_chrome_user_agent(os_name, chrome_major)} Edg/{chrome_major}.0.0.0"
+
+
+def build_firefox_user_agent(os_name: str, firefox_major: int = DEFAULT_FIREFOX_MAJOR) -> str:
+    """Return a clean desktop Firefox (Gecko) User-Agent string."""
+    normalized = os_name.lower()
+    if normalized == "macos":
+        return (
+            f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{firefox_major}.0) "
+            f"Gecko/20100101 Firefox/{firefox_major}.0"
+        )
+    if normalized == "windows":
+        return (
+            f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{firefox_major}.0) "
+            f"Gecko/20100101 Firefox/{firefox_major}.0"
+        )
+    return (
+        f"Mozilla/5.0 (X11; Linux x86_64; rv:{firefox_major}.0) "
+        f"Gecko/20100101 Firefox/{firefox_major}.0"
+    )
+
+
+_UA_RV_RE = re.compile(r"rv:\d+(?:\.\d+)*")
+_UA_FIREFOX_RE = re.compile(r"Firefox/\d+(?:\.\d+)*")
+
+
+def align_firefox_user_agent(user_agent: str, firefox_major: int) -> str:
+    """Rewrite only the ``rv:`` and ``Firefox/`` version tokens to the real Gecko major.
+
+    The rest of a (possibly custom) UA is kept intact. A Gecko engine cannot claim a
+    different release than it actually is: version-gated JS/CSS features would contradict it.
+    """
+    aligned = _UA_RV_RE.sub(f"rv:{firefox_major}.0", user_agent)
+    return _UA_FIREFOX_RE.sub(f"Firefox/{firefox_major}.0", aligned)
+
+
+_ANGLE_RE = re.compile(
+    r"^ANGLE \((?P<vendor>[^,]+), (?P<body>.+?)(?:, (?:D3D11|D3D9|OpenGL[^)]*|Vulkan[^)]*|Metal[^)]*))?\)$"
+)
+_PCI_ID_RE = re.compile(r"\s*\(0x[0-9A-Fa-f]{4,8}\)")
+_APPLE_CHIP_RE = re.compile(r"Apple (M\d+)")
+_OR_SIMILAR = ", or similar"
+
+
+def gecko_webgl_identity(
+    vendor: str | None, renderer: str | None, os_name: str | None
+) -> tuple[str | None, str | None]:
+    """Convert a Chromium-format WebGL vendor/renderer pair into what Firefox reports.
+
+    Firefox sanitizes ``UNMASKED_RENDERER_WEBGL`` (``webgl.sanitize-unmasked-renderer``):
+    the string ends in ``", or similar"``, drops PCI device ids, and on macOS it reports
+    the native ``Apple`` vendor instead of Chromium's ``Google Inc. (Apple)`` ANGLE wrapper.
+    Values that already look like Gecko output are returned unchanged.
+    """
+    if not renderer:
+        return vendor, renderer
+    renderer = renderer.strip()
+    if renderer.endswith(_OR_SIMILAR):
+        return vendor, renderer
+
+    normalized_os = (os_name or "").lower()
+    angle = _ANGLE_RE.match(renderer)
+
+    if normalized_os == "macos":
+        chip = _APPLE_CHIP_RE.search(renderer)
+        if chip or "Apple" in renderer:
+            return "Apple", f"Apple {chip.group(1) if chip else 'M1'}{_OR_SIMILAR}"
+        # Intel / AMD Macs: keep the bare GPU name without the ANGLE wrapper.
+        body = angle.group("body") if angle else renderer
+        gpu_vendor = angle.group("vendor") if angle else (vendor or "")
+        return gpu_vendor.replace("Google Inc. (", "").rstrip(")") or vendor, (
+            f"{_PCI_ID_RE.sub('', body).strip()}{_OR_SIMILAR}"
+        )
+
+    if normalized_os == "windows":
+        if angle:
+            body = _PCI_ID_RE.sub("", angle.group("body")).strip()
+            gecko_vendor = vendor or f"Google Inc. ({angle.group('vendor')})"
+            return gecko_vendor, f"ANGLE ({angle.group('vendor')}, {body}){_OR_SIMILAR}"
+        return vendor, f"{_PCI_ID_RE.sub('', renderer).strip()}{_OR_SIMILAR}"
+
+    # Linux: Firefox talks to Mesa/the driver directly, no ANGLE wrapper.
+    if angle:
+        body = _PCI_ID_RE.sub("", angle.group("body")).strip()
+        return angle.group("vendor"), f"{body}{_OR_SIMILAR}"
+    plain_vendor = (vendor or "").replace("Google Inc. (", "").rstrip(")") or vendor
+    return plain_vendor, f"{_PCI_ID_RE.sub('', renderer).strip()}{_OR_SIMILAR}"
+
+
+def default_brand_for_kernel(kernel_family: str) -> KernelBrand:
+    return "camoufox" if str(kernel_family).lower() == "firefox" else "chrome"
+
+
+def normalize_kernel_choice(
+    kernel_family: str | None = None,
+    kernel_brand: str | None = None,
+) -> tuple[KernelFamily, KernelBrand]:
+    """Normalize kernel family + brand pair into consistent values."""
+    brand_raw = (kernel_brand or "").lower()
+    fam_raw = (kernel_family or "").lower()
+    if not fam_raw:
+        if brand_raw in {"firefox", "camoufox"}:
+            fam_raw = "firefox"
+        else:
+            fam_raw = "chromium"
+    family: KernelFamily = "firefox" if fam_raw == "firefox" else "chromium"
+    if family == "firefox":
+        brand: KernelBrand = "firefox" if brand_raw == "firefox" else "camoufox"
+    else:
+        brand = "edge" if brand_raw == "edge" else "chrome"
+    return family, brand
+
+
+def build_kernel_user_agent(
+    os_name: str,
+    *,
+    kernel_family: str = "chromium",
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
+) -> str:
+    """Build a realistic User-Agent string for the chosen OS, kernel family, brand, and version."""
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
+    if family == "firefox":
+        major = int(kernel_version or DEFAULT_FIREFOX_MAJOR)
+        return build_firefox_user_agent(os_name, major)
+    major = int(kernel_version or DEFAULT_CHROME_MAJOR)
+    if brand == "edge":
+        return build_edge_user_agent(os_name, major)
+    return build_chrome_user_agent(os_name, major)
+
+
+def generate_device_name(os_name: str) -> str:
+    """Generate a realistic host computer name matching the emulated OS."""
+    token = secrets.token_hex(3).upper()
+    normalized = os_name.lower()
+    if normalized == "macos":
+        return f"MacBook-Pro-{token[:4]}"
+    if normalized == "windows":
+        return f"DESKTOP-{token}"
+    return f"workstation-{token[:4].lower()}"
+
+
+def generate_mac_address() -> str:
+    """Generate a realistic locally-administered unicast MAC address."""
+    octets = [secrets.randbelow(256) for _ in range(6)]
+    octets[0] = (octets[0] & 0xFE) | 0x02  # unicast, locally administered
+    return ":".join(f"{b:02X}" for b in octets)
+
+
+def os_version_label(
+    os_name: str, platform_version: str | None = None, arch: str | None = None
+) -> str:
+    """Human-readable OS platform label such as 'Windows 11' or 'macOS 15 (Apple Silicon)'."""
+    norm = (os_name or "").lower()
+    ver = str(platform_version or "")
+    if norm == "windows":
+        if ver.startswith("10."):
+            return "Windows 10"
+        return "Windows 11"
+    if norm == "macos":
+        major = ver.split(".")[0] if ver else "15"
+        arch_label = "Intel" if (arch or "").lower() == "x86" else "Apple Silicon"
+        return f"macOS {major} ({arch_label})"
+    return "Linux x86_64"
 
 
 def _mac(
@@ -1110,36 +1284,98 @@ def build_pinned_fingerprint(
     preset: dict[str, Any],
     *,
     chrome_major: int = DEFAULT_CHROME_MAJOR,
+    kernel_family: str = "chromium",
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
+    os_version: str | None = None,
+    architecture: str | None = None,
+    user_agent: str | None = None,
+    screen_width: int | None = None,
+    screen_height: int | None = None,
+    device_pixel_ratio: float | None = None,
+    hardware_concurrency: int | None = None,
+    device_memory: int | None = None,
+    webgl_vendor: str | None = None,
+    webgl_renderer: str | None = None,
+    fonts: list[str] | None = None,
+    device_name: str | None = None,
+    mac_address: str | None = None,
+    media_devices: dict[str, int] | None = None,
     seeds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Convert a canonical Chrome preset into a pinned profile fingerprint with 16-byte seeds."""
+    """Convert a canonical desktop preset into a pinned profile fingerprint with 16-byte seeds."""
     os_name = str(preset.get("os") or "windows").lower()
-    major = int(chrome_major or preset.get("chrome_major") or DEFAULT_CHROME_MAJOR)
-    ua = build_chrome_user_agent(os_name, major)
+    family, brand = normalize_kernel_choice(kernel_family, kernel_brand)
+    default_major = (
+        DEFAULT_FIREFOX_MAJOR if family == "firefox" else int(chrome_major or DEFAULT_CHROME_MAJOR)
+    )
+    major = int(
+        kernel_version
+        or preset.get("kernel_version")
+        or preset.get("chrome_major")
+        or default_major
+    )
+    ua = (
+        user_agent.strip()
+        if isinstance(user_agent, str) and user_agent.strip()
+        else build_kernel_user_agent(
+            os_name, kernel_family=family, kernel_brand=brand, kernel_version=major
+        )
+    )
     seed_map = seeds or {}
+    w = int(screen_width or preset["screen_width"])
+    h = int(screen_height or preset["screen_height"])
+    taskbar = 38 if os_name == "macos" else 48 if os_name == "windows" else 32
+    avail_w = w if screen_width else int(preset.get("avail_width") or w)
+    avail_h = (
+        max(480, h - taskbar)
+        if screen_height
+        else int(preset.get("avail_height") or max(480, h - taskbar))
+    )
+    arch = str(
+        architecture or preset.get("architecture") or ("arm" if os_name == "macos" else "x86")
+    )
+    plat_ver = str(
+        os_version
+        or preset.get("platform_version")
+        or ("15.4.0" if os_name == "macos" else "15.0.0" if os_name == "windows" else "6.8.0")
+    )
     return {
         "user_agent": ua,
         "chrome_major": major,
+        "kernel_family": family,
+        "kernel_brand": brand,
+        "kernel_version": major,
         "platform": preset["platform"],
-        "platform_version": preset["platform_version"],
-        "architecture": preset["architecture"],
-        "bitness": preset["bitness"],
+        "platform_version": plat_ver,
+        "architecture": arch,
+        "bitness": preset.get("bitness", "64"),
         "model": preset.get("model", ""),
         "mobile": bool(preset.get("mobile", False)),
-        "screen_width": int(preset["screen_width"]),
-        "screen_height": int(preset["screen_height"]),
-        "avail_width": int(preset["avail_width"]),
-        "avail_height": int(preset["avail_height"]),
+        "screen_width": w,
+        "screen_height": h,
+        "avail_width": avail_w,
+        "avail_height": avail_h,
         "color_depth": int(preset.get("color_depth", 24)),
-        "device_pixel_ratio": preset.get("device_pixel_ratio", 1),
-        "hardware_concurrency": int(preset["hardware_concurrency"]),
-        "device_memory": int(preset.get("device_memory", 8)),
-        "webgl_vendor": preset["webgl_vendor"],
-        "webgl_renderer": preset["webgl_renderer"],
+        "device_pixel_ratio": float(
+            device_pixel_ratio
+            if device_pixel_ratio is not None
+            else preset.get("device_pixel_ratio", 2 if os_name == "macos" else 1)
+        ),
+        "hardware_concurrency": int(hardware_concurrency or preset["hardware_concurrency"]),
+        "device_memory": int(device_memory or preset.get("device_memory", 8)),
+        "webgl_vendor": str(webgl_vendor or preset["webgl_vendor"]),
+        "webgl_renderer": str(webgl_renderer or preset["webgl_renderer"]),
         "canvas_seed": seed_map.get("canvas_seed") or secrets.token_hex(16),
         "audio_seed": seed_map.get("audio_seed") or secrets.token_hex(16),
         "webgl_seed": seed_map.get("webgl_seed") or secrets.token_hex(16),
-        "fonts": list(preset.get("fonts") or []),
+        "client_rects_seed": seed_map.get("client_rects_seed") or secrets.token_hex(16),
+        "fonts": list(fonts) if fonts is not None else list(preset.get("fonts") or []),
+        "device_name": device_name or preset.get("device_name") or generate_device_name(os_name),
+        "mac_address": mac_address or preset.get("mac_address") or generate_mac_address(),
+        "media_devices": dict(media_devices)
+        if isinstance(media_devices, dict)
+        else {"audioinput": 1, "audiooutput": 2, "videoinput": 1},
     }
 
 
@@ -1210,16 +1446,17 @@ def pinned_os(pin: dict[str, Any] | None) -> OSName | None:
 
 
 def browser_major(pin: dict[str, Any] | None) -> int | None:
-    """Return the browser major version from a Chrome or legacy Firefox pin."""
+    """Return the browser major version from a Chrome, Edge, or Firefox pin."""
     if not pin:
         return None
-    explicit = pin.get("chrome_major")
-    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
-        return explicit
+    for key in ("kernel_version", "chrome_major", "firefox_major"):
+        explicit = pin.get(key)
+        if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
+            return explicit
     ua = pin_user_agent(pin)
     if not ua:
         return None
-    match = _CHROME_MAJOR_RE.search(ua) or _FIREFOX_MAJOR_RE.search(ua)
+    match = _EDGE_MAJOR_RE.search(ua) or _CHROME_MAJOR_RE.search(ua) or _FIREFOX_MAJOR_RE.search(ua)
     return int(match.group(1)) if match else None
 
 
@@ -1239,8 +1476,11 @@ def normalize_pinned_fingerprint(
     *,
     os_hint: str | None = None,
     chrome_major: int = DEFAULT_CHROME_MAJOR,
+    kernel_family: str | None = None,
+    kernel_brand: str | None = None,
+    kernel_version: int | None = None,
 ) -> dict[str, Any]:
-    """Ensure a pinned fingerprint carries all Chromium CDP fields + deterministic seeds."""
+    """Ensure a pinned fingerprint carries all Chromium/Firefox fields + deterministic seeds."""
     if not pin:
         return {}
     out = dict(pin)
@@ -1248,12 +1488,29 @@ def normalize_pinned_fingerprint(
     if inferred_os not in {"macos", "windows", "linux"}:
         inferred_os = "windows"
 
-    # Migrate legacy Camoufox dotted keys into canonical Chromium keys while keeping hardware!
+    family, brand = normalize_kernel_choice(
+        kernel_family or out.get("kernel_family"),
+        kernel_brand or out.get("kernel_brand"),
+    )
+    default_major = DEFAULT_FIREFOX_MAJOR if family == "firefox" else chrome_major
+    target_major = int(kernel_version or out.get("kernel_version") or default_major)
+
     ua = pin_user_agent(out)
-    if not ua or "Firefox/" in ua:
-        ua = build_chrome_user_agent(inferred_os, chrome_major)
+    if family == "firefox":
+        if not ua or ("Firefox/" not in ua and "Gecko/" not in ua):
+            ua = build_firefox_user_agent(inferred_os, target_major)
+    elif brand == "edge":
+        if not ua or "Firefox/" in ua or "Edg/" not in ua:
+            ua = build_edge_user_agent(inferred_os, target_major)
+    else:
+        if not ua or "Firefox/" in ua:
+            ua = build_chrome_user_agent(inferred_os, target_major)
     out["user_agent"] = ua
-    out["chrome_major"] = browser_major({"user_agent": ua}) or chrome_major
+    parsed_major = browser_major({"user_agent": ua}) or target_major
+    out["chrome_major"] = parsed_major
+    out["kernel_family"] = family
+    out["kernel_brand"] = brand
+    out["kernel_version"] = parsed_major
 
     default_platform = {"macos": "MacIntel", "windows": "Win32", "linux": "Linux x86_64"}[
         inferred_os
@@ -1297,6 +1554,11 @@ def normalize_pinned_fingerprint(
     out.setdefault("canvas_seed", secrets.token_hex(16))
     out.setdefault("audio_seed", secrets.token_hex(16))
     out.setdefault("webgl_seed", secrets.token_hex(16))
+    out.setdefault("client_rects_seed", secrets.token_hex(16))
+    out.setdefault("device_name", generate_device_name(inferred_os))
+    out.setdefault("mac_address", generate_mac_address())
+    if not isinstance(out.get("media_devices"), dict):
+        out["media_devices"] = {"audioinput": 1, "audiooutput": 2, "videoinput": 1}
     if not isinstance(out.get("fonts"), list):
         out["fonts"] = list(
             _MACOS_FONTS
@@ -1313,13 +1575,24 @@ def refresh_chrome_version(
     *,
     target_major: int = DEFAULT_CHROME_MAJOR,
     os_hint: str | None = None,
+    kernel_family: str | None = None,
+    kernel_brand: str | None = None,
 ) -> dict[str, Any]:
-    """Advance only the Chrome version/User-Agent of a pinned fingerprint, keeping all hardware."""
+    """Advance only the browser version/User-Agent of a pinned fingerprint, keeping all hardware."""
     updated = dict(pin)
     os_name = pinned_os(updated) or (os_hint.lower() if os_hint else None) or "windows"
-    new_ua = build_chrome_user_agent(os_name, target_major)
+    family, brand = normalize_kernel_choice(
+        kernel_family or updated.get("kernel_family"),
+        kernel_brand or updated.get("kernel_brand"),
+    )
+    new_ua = build_kernel_user_agent(
+        os_name, kernel_family=family, kernel_brand=brand, kernel_version=target_major
+    )
     updated["user_agent"] = new_ua
     updated["chrome_major"] = target_major
+    updated["kernel_family"] = family
+    updated["kernel_brand"] = brand
+    updated["kernel_version"] = target_major
     if "navigator.userAgent" in updated:
         updated["navigator.userAgent"] = new_ua
     return updated

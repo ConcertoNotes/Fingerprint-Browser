@@ -224,7 +224,7 @@ test("updater compares local dist and remote feed and always picks the newest ve
 
   // 1) Local dist (0.6.6) beats remote (0.6.5) via local-update-source.json
   const userData = tmp("prism-userdata-");
-  const distDir = tmp("prism-local-dist-");
+  const distDir = path.join(userData, "local-builds", "0.6.6");
   writeLocalDistArtifact(distDir, { version: "0.6.6", payload: localBuf });
   fs.writeFileSync(path.join(userData, LOCAL_SOURCE_FILE), JSON.stringify({ dist_dir: distDir }));
 
@@ -276,6 +276,33 @@ test("updater compares local dist and remote feed and always picks the newest ve
   const third = await mgr.checkNow();
   assert.equal(third.version, "0.6.8");
   assert.equal(third.source, "local");
+});
+
+test("packaged macOS updates never probe legacy Desktop source markers", (t) => {
+  const userData = tmp("prism-feed-privacy-");
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const desktop = path.join(os.homedir(), "Desktop", "project", "dist");
+  fs.writeFileSync(path.join(userData, LOCAL_SOURCE_FILE), JSON.stringify({ dist_dir: desktop }));
+  const existsSync = fs.existsSync;
+  t.mock.method(fs, "existsSync", (file) => {
+    assert.ok(!String(file).startsWith(desktop), "must reject the marker before accessing Desktop");
+    return existsSync(file);
+  });
+  const mgr = new UpdateManager({
+    app: { isPackaged: true, getVersion: () => "0.6.12" },
+    userDataDir: userData,
+    platform: "darwin",
+    feedUrl: null,
+  });
+  assert.equal(mgr._readLocalCandidate(), null);
+
+  for (const directory of [path.join(userData, "local-builds-evil"), path.join(userData, "local-builds", "..", "old")]) {
+    fs.writeFileSync(path.join(userData, LOCAL_SOURCE_FILE), JSON.stringify({ dist_dir: directory }));
+    assert.equal(mgr._resolveLocalDistDir(), null);
+  }
+  const feed = path.join(userData, "local-builds", "0.6.13");
+  fs.writeFileSync(path.join(userData, LOCAL_SOURCE_FILE), JSON.stringify({ dist_dir: feed }));
+  assert.equal(mgr._resolveLocalDistDir(), feed);
 });
 
 test("pickLatestCandidate breaks same-version ties by timestamp then local preference", () => {

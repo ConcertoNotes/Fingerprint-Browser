@@ -20,6 +20,9 @@ from camoufox_pm.api.dependencies import get_profile_manager, require_desktop_to
 from camoufox_pm.api.errors import ApiError, validation_message
 from camoufox_pm.api.models.profiles import (
     ActiveBrowsersResponse,
+    BatchProfileCreateRequest,
+    BatchProfileCreateResponse,
+    BatchProfileFailure,
     BrowserCloseResponse,
     BrowsersCloseAllResponse,
     BulkTagsRequest,
@@ -44,6 +47,7 @@ from camoufox_pm.api.models.system import ApiResponse, DevicePreset, PresetListD
 from camoufox_pm.core import proxy_check
 from camoufox_pm.core.database import StaleWriteError
 from camoufox_pm.core.isolated_terminal import TerminalLaunchError, open_isolated_terminal
+from camoufox_pm.core.kernels import KernelUnavailableError
 from camoufox_pm.core.leases import ProfileLocked
 from camoufox_pm.core.mihomo_manager import MihomoUnavailable
 from camoufox_pm.core.models import BrowserSettings, ProfileStatus, ProxyConfig, normalize_tags
@@ -171,6 +175,51 @@ async def create_profile(request: ProfileCreateRequest):
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+@router.post(
+    "/profiles/batch",
+    response_model=ApiResponse[BatchProfileCreateResponse],
+    status_code=status.HTTP_201_CREATED,
+    operation_id="batch_create_profiles",
+    summary="Batch-create isolated browser profiles with deduplicated hardware fingerprints.",
+)
+async def batch_create_profiles(request: BatchProfileCreateRequest):
+    """Create up to 50 profiles in one step with unique fingerprints and optional node allocation."""
+    try:
+        profile_manager = get_profile_manager()
+        iso_dict = request.isolation.model_dump(exclude_none=True) if request.isolation else None
+        result = await profile_manager.batch_create_profiles(
+            name_prefix=request.name_prefix,
+            count=request.count,
+            start_index=request.start_index,
+            group=request.group,
+            tags=request.tags,
+            notes=request.notes,
+            isolation=iso_dict,
+            node_ids=request.node_ids,
+            node_assignment=request.node_assignment,
+            ip_drift_guard=request.ip_drift_guard,
+        )
+        policy_ver = _policy_version()
+        return ApiResponse(
+            success=True,
+            message=f"Created {result['created_count']} of {result['total_requested']} profiles",
+            data=BatchProfileCreateResponse(
+                created=[
+                    ProfileResponse.from_profile(p, active_policy_version=policy_ver)
+                    for p in result["created"]
+                ],
+                failed=[BatchProfileFailure(**item) for item in result["failed"]],
+                total_requested=result["total_requested"],
+                created_count=result["created_count"],
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"Failed to batch-create profiles: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.get(
     "/profiles/isolation/preview",
     response_model=ApiResponse[dict[str, Any]],
@@ -179,11 +228,17 @@ async def create_profile(request: ProfileCreateRequest):
 )
 async def preview_profile_isolation(
     os: Literal["macos", "windows", "linux"] | None = Query(None),
+    os_version: str | None = Query(None),
+    architecture: Literal["x86", "arm"] | None = Query(None),
+    kernel_family: Literal["chromium", "firefox"] | None = Query(None),
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = Query(None),
+    kernel_version: int | None = Query(None, ge=90, le=999),
+    kernel_id: str | None = Query(None),
     tier: Literal["strict", "standard"] | None = Query(None),
     preset_id: str | None = Query(None),
     exclude_preset_id: str | None = Query(None),
-    webrtc_policy: Literal["block", "spoof_exit"] | None = Query(None),
-    canvas_policy: Literal["stable_hardware", "session_noise"] | None = Query(None),
+    webrtc_policy: Literal["block", "spoof_exit", "forward", "real"] | None = Query(None),
+    canvas_policy: Literal["stable_hardware", "session_noise", "off"] | None = Query(None),
     locale_mode: Literal["fixed", "follow_exit"] | None = Query(None),
     timezone_mode: Literal["fixed", "follow_exit"] | None = Query(None),
     timezone: str | None = Query(None),
@@ -193,6 +248,12 @@ async def preview_profile_isolation(
     try:
         preview = await get_profile_manager().preview_isolation(
             os_choice=os,
+            os_version=os_version,
+            architecture=architecture,
+            kernel_family=kernel_family,
+            kernel_brand=kernel_brand,
+            kernel_version=kernel_version,
+            kernel_id=kernel_id,
             tier=tier,
             preset_id=preset_id,
             exclude_preset_ids={exclude_preset_id} if exclude_preset_id else None,
@@ -216,9 +277,21 @@ async def preview_profile_isolation(
 )
 async def list_profile_fingerprint_presets(
     os: Literal["macos", "windows", "linux"] | None = Query(None),
+    os_version: str | None = Query(None),
+    architecture: Literal["x86", "arm"] | None = Query(None),
+    kernel_family: Literal["chromium", "firefox"] = Query("chromium"),
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = Query(None),
+    kernel_version: int | None = Query(None, ge=90, le=999),
 ):
     """Return filtered real device presets with ``in_use`` flags."""
-    presets = await get_profile_manager().list_fingerprint_presets(os)
+    presets = await get_profile_manager().list_fingerprint_presets(
+        os,
+        kernel_family=kernel_family,
+        kernel_brand=kernel_brand,
+        kernel_version=kernel_version,
+        os_version=os_version,
+        architecture=architecture,
+    )
     return ApiResponse(
         success=True,
         message=f"{len(presets)} filtered presets available",
@@ -355,8 +428,20 @@ async def update_profile(profile_id: str, request: ProfileUpdateRequest):
         if sent.get("ip_drift_guard") is not None:
             updates["ip_drift_guard"] = sent["ip_drift_guard"]
         if sent.get("isolation") is not None:
+            clearable_iso_keys = {
+                "timezone",
+                "geolocation",
+                "kernel_version",
+                "kernel_id",
+                "os_version",
+                "architecture",
+                "device_name",
+                "mac_address",
+            }
             updates["isolation"] = {
-                k: v for k, v in sent["isolation"].items() if v is not None or k == "timezone"
+                k: v
+                for k, v in sent["isolation"].items()
+                if v is not None or k in clearable_iso_keys
             }
 
         expected_row_version = sent.get("row_version")
@@ -489,6 +574,8 @@ async def prepare_profile_session(
         return ApiResponse(success=True, message="Profile session ready", data=payload)
     except ExitIpDriftError as e:
         raise ApiError(409, str(e), "exit_ip_drift", details=[e.to_detail()]) from e
+    except KernelUnavailableError as e:
+        raise ApiError(e.status, str(e), e.code) from e
     except NetworkLaunchError as e:
         raise ApiError(e.status, str(e), e.code) from e
     except ProfileLocked as e:
@@ -552,6 +639,8 @@ async def launch_profile(
         )
     except ExitIpDriftError as e:
         raise ApiError(409, str(e), "exit_ip_drift", details=[e.to_detail()]) from e
+    except KernelUnavailableError as e:
+        raise ApiError(e.status, str(e), e.code) from e
     except NetworkLaunchError as e:
         raise ApiError(e.status, str(e), e.code) from e
     except ProfileLocked as e:
@@ -800,10 +889,24 @@ async def export_profile(profile_id: str):
     summary="Reset the fingerprint.",
     description="Allocate and immediately pin a fresh deduplicated real-device fingerprint.",
 )
-async def reset_profile_fingerprint(profile_id: str):
+async def reset_profile_fingerprint(
+    profile_id: str,
+    os: Literal["macos", "windows", "linux"] | None = Query(None),
+    preset_id: str | None = Query(None),
+    kernel_family: Literal["chromium", "firefox"] | None = Query(None),
+    kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = Query(None),
+    kernel_version: int | None = Query(None, ge=90, le=999),
+):
     """Reset and regenerate a profile's fingerprint."""
     try:
-        updated_profile = await get_profile_manager().rotate_profile_fingerprint(profile_id)
+        updated_profile = await get_profile_manager().rotate_profile_fingerprint(
+            profile_id,
+            os_choice=os,
+            preset_id=preset_id,
+            kernel_family=kernel_family,
+            kernel_brand=kernel_brand,
+            kernel_version=kernel_version,
+        )
         if not updated_profile:
             raise HTTPException(status_code=404, detail=f"Profile with ID {profile_id} not found")
         return ProfileResponse.from_profile(
@@ -811,6 +914,8 @@ async def reset_profile_fingerprint(profile_id: str):
         )
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except StaleWriteError:
         raise
     except Exception as e:

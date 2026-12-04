@@ -17,10 +17,13 @@ from .browser_session import BrowserSessionManager
 from .database import StaleWriteError, StorageManager
 from .isolation import (
     DEFAULT_CHROME_MAJOR,
+    DEFAULT_FIREFOX_MAJOR,
     IsolationPolicy,
     ProfileIsolation,
+    align_firefox_user_agent,
     allocate_isolation,
     browser_major,
+    build_kernel_user_agent,
     compile_session_payload,
     compute_fingerprint_hash,
     compute_hardware_signature,
@@ -28,6 +31,7 @@ from .isolation import (
     isolation_from_legacy_row,
     list_filtered_presets,
     load_active_policy,
+    normalize_kernel_choice,
     normalize_pinned_fingerprint,
     parse_isolation,
     pinned_os,
@@ -36,6 +40,7 @@ from .isolation import (
 )
 from .isolation import audit_profile as run_isolation_audit
 from .isolation.chrome_presets import pin_cores, pin_screen
+from .kernels import KernelRegistry, launch_external_kernel
 from .leases import ProfileLocked, make_lease_holder
 from .models import (
     BrowserSettings,
@@ -54,7 +59,12 @@ from .network_catalog import NetworkCatalog
 from .network_catalog import now as network_now
 from .network_probe import NetworkProbe
 from .process_lock import profile_lock
-from .profile_operations import profile_data_path, profile_operation, run_file_operation
+from .profile_operations import (
+    copy_profile_data,
+    profile_data_path,
+    profile_operation,
+    run_file_operation,
+)
 
 
 class ExitIpDriftError(RuntimeError):
@@ -226,7 +236,16 @@ class ProfileManager:
                     signatures.add(sig)
         return hashes, preset_ids, signatures
 
-    async def list_fingerprint_presets(self, os_name: str | None = None) -> list[dict[str, Any]]:
+    async def list_fingerprint_presets(
+        self,
+        os_name: str | None = None,
+        *,
+        kernel_family: str = "chromium",
+        kernel_brand: str | None = None,
+        kernel_version: int | None = None,
+        os_version: str | None = None,
+        architecture: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return quality-filtered real device presets annotated with ``in_use``."""
         policy, _ = self.active_policy()
         hashes, preset_ids, signatures = await self._existing_isolation_sets()
@@ -236,6 +255,11 @@ class ProfileManager:
             used_hashes=hashes,
             used_preset_ids=preset_ids,
             used_signatures=signatures,
+            kernel_family=kernel_family,
+            kernel_brand=kernel_brand,
+            kernel_version=kernel_version,
+            os_version=os_version,
+            architecture=architecture,
         )
 
     async def preview_isolation(
@@ -245,8 +269,14 @@ class ProfileManager:
         tier: Literal["strict", "standard"] | None = None,
         preset_id: str | None = None,
         exclude_preset_ids: set[str] | None = None,
-        webrtc_policy: Literal["block", "spoof_exit"] | None = None,
-        canvas_policy: Literal["stable_hardware", "session_noise"] | None = None,
+        kernel_family: Literal["chromium", "firefox"] | None = None,
+        kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = None,
+        kernel_version: int | None = None,
+        kernel_id: str | None = None,
+        os_version: str | None = None,
+        architecture: Literal["x86", "arm"] | None = None,
+        webrtc_policy: Literal["block", "spoof_exit", "forward", "real"] | None = None,
+        canvas_policy: Literal["stable_hardware", "session_noise", "off"] | None = None,
         locale_mode: Literal["fixed", "follow_exit"] | None = None,
         languages: list[str] | None = None,
         timezone_mode: Literal["fixed", "follow_exit"] | None = None,
@@ -265,6 +295,12 @@ class ProfileManager:
             existing_preset_ids=preset_ids,
             existing_signatures=signatures,
             exclude_preset_ids=exclude_preset_ids,
+            kernel_family=kernel_family,
+            kernel_brand=kernel_brand,
+            kernel_version=kernel_version,
+            kernel_id=kernel_id,
+            os_version=os_version,
+            architecture=architecture,
             webrtc_policy=webrtc_policy,
             canvas_policy=canvas_policy,
             locale_mode=locale_mode,
@@ -279,6 +315,9 @@ class ProfileManager:
             used_hashes=hashes,
             used_preset_ids=preset_ids,
             used_signatures=signatures,
+            kernel_family=iso.kernel_family,
+            kernel_brand=iso.kernel_brand,
+            kernel_version=iso.kernel_version,
         )
         unused_count = sum(1 for item in filtered if not item["in_use"])
         iso_public = iso.model_dump(mode="json")
@@ -394,14 +433,35 @@ class ProfileManager:
                 preset_id=chosen_preset,
                 existing_preset_ids=preset_ids,
                 existing_signatures=signatures,
+                kernel_family=iso_input.get("kernel_family"),
+                kernel_brand=iso_input.get("kernel_brand"),
+                kernel_version=iso_input.get("kernel_version"),
+                kernel_id=iso_input.get("kernel_id"),
+                os_version=iso_input.get("os_version"),
+                architecture=iso_input.get("architecture"),
                 webrtc_policy=chosen_webrtc,
                 canvas_policy=chosen_canvas,
+                webgl_policy=iso_input.get("webgl_policy"),
+                audio_policy=iso_input.get("audio_policy"),
+                client_rects_policy=iso_input.get("client_rects_policy"),
+                fonts_policy=iso_input.get("fonts_policy"),
+                media_devices_policy=iso_input.get("media_devices_policy"),
+                speech_voices_policy=iso_input.get("speech_voices_policy"),
                 locale_mode=chosen_locale_mode,
                 languages=chosen_languages,
                 timezone_mode=chosen_tz_mode,
                 timezone=chosen_tz,
+                geolocation_mode=iso_input.get("geolocation_mode"),
+                geolocation=iso_input.get("geolocation"),
+                do_not_track=iso_input.get("do_not_track"),
+                port_scan_protection=iso_input.get("port_scan_protection"),
+                port_scan_allowlist=iso_input.get("port_scan_allowlist"),
+                device_name=iso_input.get("device_name"),
+                mac_address=iso_input.get("mac_address"),
+                startup_urls=iso_input.get("startup_urls"),
                 install_webrtc_guard=chosen_guard,
                 window_size=chosen_win,
+                fingerprint_overrides=iso_input.get("fingerprint_overrides"),
             )
             # Apply explicit hardware_concurrency override from browser_settings if provided.
             if (
@@ -456,6 +516,78 @@ class ProfileManager:
         logger.info(f"Profile '{name}' created with ID: {profile.id} ({profile.fingerprint_hash})")
         return profile
 
+    async def batch_create_profiles(
+        self,
+        *,
+        name_prefix: str,
+        count: int,
+        start_index: int = 1,
+        group: str | None = None,
+        tags: list[str] | None = None,
+        notes: str | None = None,
+        isolation: dict[str, Any] | ProfileIsolation | None = None,
+        node_ids: list[str] | None = None,
+        node_assignment: Literal["none", "round_robin", "unique_only"] = "none",
+        ip_drift_guard: bool = True,
+    ) -> dict[str, Any]:
+        """Batch-create ``count`` profiles with deduplicated hardware fingerprints."""
+        if count < 1 or count > 50:
+            raise ValueError("Batch count must be between 1 and 50")
+        prefix = name_prefix.strip()
+        if not prefix:
+            raise ValueError("Name prefix cannot be empty")
+
+        base_iso = (
+            isolation.model_dump(exclude_none=True)
+            if isinstance(isolation, ProfileIsolation)
+            else dict(isolation or {})
+        )
+        # Never force every profile in a batch onto the same preset_id.
+        base_iso.pop("preset_id", None)
+        base_iso.pop("device_name", None)
+        base_iso.pop("mac_address", None)
+
+        pool = [nid for nid in (node_ids or []) if isinstance(nid, str) and nid.strip()]
+        if node_assignment == "unique_only":
+            pool = list(dict.fromkeys(pool))
+            if len(pool) < count:
+                raise ValueError("Choose a different proxy node for each browser.")
+        if node_assignment == "round_robin" and not pool:
+            raise ValueError("Choose a proxy node to continue.")
+        created: list[Profile] = []
+        failed: list[dict[str, Any]] = []
+        width = max(2, len(str(start_index + count - 1)))
+
+        for offset in range(count):
+            seq = start_index + offset
+            profile_name = f"{prefix}-{seq:0{width}d}"
+            assigned_node: str | None = None
+            if node_assignment == "round_robin":
+                assigned_node = pool[offset % len(pool)]
+            elif node_assignment == "unique_only":
+                assigned_node = pool[offset]
+
+            try:
+                prof = await self.create_profile(
+                    name=profile_name,
+                    group=group,
+                    tags=list(tags or []),
+                    notes=notes,
+                    node_id=assigned_node,
+                    isolation=dict(base_iso),
+                    ip_drift_guard=ip_drift_guard,
+                )
+                created.append(prof)
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"index": seq, "name": profile_name, "error": str(exc)})
+
+        return {
+            "created": created,
+            "failed": failed,
+            "total_requested": count,
+            "created_count": len(created),
+        }
+
     async def get_profile(self, profile_id: str) -> Profile | None:
         """Get a profile by ID."""
         profile = await self.storage.get_profile(profile_id)
@@ -503,20 +635,185 @@ class ProfileManager:
                     merged_iso = current_iso.model_dump()
                     for field_key in (
                         "tier",
+                        "kernel_family",
+                        "kernel_brand",
+                        "kernel_version",
+                        "kernel_id",
                         "os",
+                        "os_version",
+                        "architecture",
                         "webrtc_policy",
                         "canvas_policy",
+                        "webgl_policy",
+                        "audio_policy",
+                        "client_rects_policy",
+                        "fonts_policy",
+                        "media_devices_policy",
+                        "speech_voices_policy",
                         "locale_mode",
                         "languages",
                         "timezone_mode",
                         "timezone",
+                        "geolocation_mode",
+                        "geolocation",
+                        "do_not_track",
+                        "port_scan_protection",
+                        "port_scan_allowlist",
+                        "device_name",
+                        "mac_address",
+                        "startup_urls",
                         "install_webrtc_guard",
                         "window_size",
                     ):
                         if field_key in value:
                             merged_iso[field_key] = value[field_key]
-                    updated_iso = ProfileIsolation.model_validate(merged_iso)
+
+                    fam, brand = normalize_kernel_choice(
+                        merged_iso.get("kernel_family"), merged_iso.get("kernel_brand")
+                    )
+                    merged_iso["kernel_family"] = fam
+                    merged_iso["kernel_brand"] = brand
+
+                    requested_preset = value.get("preset_id")
+                    os_changed = "os" in value and value["os"] != current_iso.os
+                    arch_changed = (
+                        "architecture" in value
+                        and value["architecture"] is not None
+                        and value["architecture"] != current_iso.architecture
+                    )
+                    reallocate = (
+                        bool(value.get("reallocate_hardware"))
+                        or os_changed
+                        or (
+                            requested_preset is not None
+                            and requested_preset != current_iso.preset_id
+                        )
+                        or arch_changed
+                    )
+                    fp_overrides = (
+                        dict(value["fingerprint_overrides"])
+                        if isinstance(value.get("fingerprint_overrides"), dict)
+                        else {}
+                    )
+
+                    if reallocate:
+                        hashes, preset_ids, signatures = await self._existing_isolation_sets(
+                            exclude_profile_id=profile_id
+                        )
+                        win_val = merged_iso.get("window_size")
+                        win_tuple = (
+                            (int(win_val[0]), int(win_val[1]))
+                            if isinstance(win_val, (list, tuple)) and len(win_val) == 2
+                            else None
+                        )
+                        updated_iso = allocate_isolation(
+                            os_choice=merged_iso.get("os"),
+                            tier=merged_iso.get("tier"),
+                            existing_hashes=hashes,
+                            policy=policy,
+                            preset_id=requested_preset,
+                            existing_preset_ids=preset_ids,
+                            existing_signatures=signatures,
+                            kernel_family=fam,
+                            kernel_brand=brand,
+                            kernel_version=merged_iso.get("kernel_version"),
+                            kernel_id=merged_iso.get("kernel_id"),
+                            os_version=merged_iso.get("os_version"),
+                            architecture=merged_iso.get("architecture"),
+                            webrtc_policy=merged_iso.get("webrtc_policy"),
+                            canvas_policy=merged_iso.get("canvas_policy"),
+                            webgl_policy=merged_iso.get("webgl_policy"),
+                            audio_policy=merged_iso.get("audio_policy"),
+                            client_rects_policy=merged_iso.get("client_rects_policy"),
+                            fonts_policy=merged_iso.get("fonts_policy"),
+                            media_devices_policy=merged_iso.get("media_devices_policy"),
+                            speech_voices_policy=merged_iso.get("speech_voices_policy"),
+                            locale_mode=merged_iso.get("locale_mode"),
+                            languages=merged_iso.get("languages"),
+                            timezone_mode=merged_iso.get("timezone_mode"),
+                            timezone=merged_iso.get("timezone"),
+                            geolocation_mode=merged_iso.get("geolocation_mode"),
+                            geolocation=merged_iso.get("geolocation"),
+                            do_not_track=merged_iso.get("do_not_track"),
+                            port_scan_protection=merged_iso.get("port_scan_protection"),
+                            port_scan_allowlist=merged_iso.get("port_scan_allowlist"),
+                            device_name=merged_iso.get("device_name"),
+                            mac_address=merged_iso.get("mac_address"),
+                            startup_urls=merged_iso.get("startup_urls"),
+                            install_webrtc_guard=merged_iso.get("install_webrtc_guard"),
+                            window_size=win_tuple,
+                            fingerprint_overrides=fp_overrides or None,
+                        )
+                    else:
+                        updated_iso = ProfileIsolation.model_validate(merged_iso)
+                        pin = dict(updated_iso.pinned_fingerprint or profile.fingerprint or {})
+                        kernel_changed = (
+                            fam != current_iso.kernel_family
+                            or brand != current_iso.kernel_brand
+                            or updated_iso.kernel_version != current_iso.kernel_version
+                        )
+                        if pin:
+                            if kernel_changed and "user_agent" not in fp_overrides:
+                                target_v = updated_iso.kernel_version or (
+                                    DEFAULT_FIREFOX_MAJOR
+                                    if fam == "firefox"
+                                    else (policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR)
+                                )
+                                pin["user_agent"] = build_kernel_user_agent(
+                                    updated_iso.os,
+                                    kernel_family=fam,
+                                    kernel_brand=brand,
+                                    kernel_version=target_v,
+                                )
+                                pin["chrome_major"] = target_v
+                                pin["kernel_family"] = fam
+                                pin["kernel_brand"] = brand
+                                pin["kernel_version"] = target_v
+                            if updated_iso.os_version:
+                                pin["platform_version"] = updated_iso.os_version
+                            if updated_iso.architecture:
+                                pin["architecture"] = updated_iso.architecture
+                            if updated_iso.device_name:
+                                pin["device_name"] = updated_iso.device_name
+                            if updated_iso.mac_address:
+                                pin["mac_address"] = updated_iso.mac_address
+                            for ov_k in (
+                                "user_agent",
+                                "screen_width",
+                                "screen_height",
+                                "device_pixel_ratio",
+                                "hardware_concurrency",
+                                "device_memory",
+                                "webgl_vendor",
+                                "webgl_renderer",
+                                "fonts",
+                                "media_devices",
+                                "device_name",
+                                "mac_address",
+                            ):
+                                if ov_k in fp_overrides and fp_overrides[ov_k] is not None:
+                                    pin[ov_k] = fp_overrides[ov_k]
+                            if "screen_width" in fp_overrides or "screen_height" in fp_overrides:
+                                sw = int(pin.get("screen_width") or 1920)
+                                sh = int(pin.get("screen_height") or 1080)
+                                taskbar = 38 if updated_iso.os == "macos" else 48
+                                pin["avail_width"] = sw
+                                pin["avail_height"] = max(480, sh - taskbar)
+                            pin = normalize_pinned_fingerprint(
+                                pin,
+                                os_hint=updated_iso.os,
+                                chrome_major=updated_iso.kernel_version
+                                or (policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR),
+                                kernel_family=fam,
+                                kernel_brand=brand,
+                                kernel_version=updated_iso.kernel_version,
+                            )
+                            updated_iso.pinned_fingerprint = pin
+                            updated_iso.fingerprint_hash = compute_fingerprint_hash(pin)
+
                     profile.isolation_config = updated_iso.model_dump(mode="json")
+                    if updated_iso.pinned_fingerprint:
+                        profile.fingerprint = dict(updated_iso.pinned_fingerprint)
                     profile.fingerprint_hash = (
                         updated_iso.fingerprint_hash or profile.fingerprint_hash
                     )
@@ -704,12 +1001,30 @@ class ProfileManager:
                 policy=policy,
                 existing_preset_ids=preset_ids,
                 existing_signatures=signatures,
+                kernel_family=source_iso.kernel_family if source_iso else None,
+                kernel_brand=source_iso.kernel_brand if source_iso else None,
+                kernel_version=source_iso.kernel_version if source_iso else None,
+                kernel_id=source_iso.kernel_id if source_iso else None,
+                os_version=source_iso.os_version if source_iso else None,
+                architecture=source_iso.architecture if source_iso else None,
                 webrtc_policy=source_iso.webrtc_policy if source_iso else None,
                 canvas_policy=source_iso.canvas_policy if source_iso else None,
+                webgl_policy=source_iso.webgl_policy if source_iso else None,
+                audio_policy=source_iso.audio_policy if source_iso else None,
+                client_rects_policy=source_iso.client_rects_policy if source_iso else None,
+                fonts_policy=source_iso.fonts_policy if source_iso else None,
+                media_devices_policy=source_iso.media_devices_policy if source_iso else None,
+                speech_voices_policy=source_iso.speech_voices_policy if source_iso else None,
                 locale_mode=source_iso.locale_mode if source_iso else None,
                 languages=source_iso.languages if source_iso else None,
                 timezone_mode=source_iso.timezone_mode if source_iso else None,
                 timezone=source_iso.timezone if source_iso else None,
+                geolocation_mode=source_iso.geolocation_mode if source_iso else None,
+                geolocation=source_iso.geolocation if source_iso else None,
+                do_not_track=source_iso.do_not_track if source_iso else None,
+                port_scan_protection=source_iso.port_scan_protection if source_iso else None,
+                port_scan_allowlist=source_iso.port_scan_allowlist if source_iso else None,
+                startup_urls=source_iso.startup_urls if source_iso else None,
                 install_webrtc_guard=source_iso.install_webrtc_guard if source_iso else None,
                 window_size=source_iso.window_size if source_iso else None,
             )
@@ -724,13 +1039,7 @@ class ProfileManager:
         source_path = profile_data_path(self, source_profile)
         if source_path.exists():
             try:
-
-                def copy_data() -> None:
-                    if any(path.is_symlink() for path in source_path.rglob("*")):
-                        raise ValueError("Cannot clone profile data containing symbolic links")
-                    shutil.copytree(source_path, profile_dir, dirs_exist_ok=True)
-
-                await run_file_operation(copy_data)
+                await run_file_operation(copy_profile_data, source_path, profile_dir)
             except BaseException:
                 shutil.rmtree(profile_dir, ignore_errors=True)
                 raise
@@ -752,6 +1061,9 @@ class ProfileManager:
         *,
         os_choice: str | None = None,
         preset_id: str | None = None,
+        kernel_family: Literal["chromium", "firefox"] | None = None,
+        kernel_brand: Literal["chrome", "edge", "firefox", "camoufox"] | None = None,
+        kernel_version: int | None = None,
     ) -> Profile | None:
         """Allocate and immediately pin a fresh deduplicated hardware fingerprint."""
         logger.info(f"Rotating fingerprint for profile {profile_id}")
@@ -780,12 +1092,34 @@ class ProfileManager:
                 existing_preset_ids=preset_ids,
                 existing_signatures=signatures,
                 exclude_preset_ids=exclude_ids,
+                kernel_family=kernel_family or (current_iso.kernel_family if current_iso else None),
+                kernel_brand=kernel_brand or (current_iso.kernel_brand if current_iso else None),
+                kernel_version=(
+                    kernel_version
+                    if kernel_version is not None
+                    else (current_iso.kernel_version if current_iso else None)
+                ),
+                kernel_id=current_iso.kernel_id if current_iso else None,
+                os_version=current_iso.os_version if (current_iso and not os_choice) else None,
+                architecture=current_iso.architecture if (current_iso and not os_choice) else None,
                 webrtc_policy=current_iso.webrtc_policy if current_iso else None,
                 canvas_policy=current_iso.canvas_policy if current_iso else None,
+                webgl_policy=current_iso.webgl_policy if current_iso else None,
+                audio_policy=current_iso.audio_policy if current_iso else None,
+                client_rects_policy=current_iso.client_rects_policy if current_iso else None,
+                fonts_policy=current_iso.fonts_policy if current_iso else None,
+                media_devices_policy=current_iso.media_devices_policy if current_iso else None,
+                speech_voices_policy=current_iso.speech_voices_policy if current_iso else None,
                 locale_mode=current_iso.locale_mode if current_iso else None,
                 languages=current_iso.languages if current_iso else None,
                 timezone_mode=current_iso.timezone_mode if current_iso else None,
                 timezone=current_iso.timezone if current_iso else None,
+                geolocation_mode=current_iso.geolocation_mode if current_iso else None,
+                geolocation=current_iso.geolocation if current_iso else None,
+                do_not_track=current_iso.do_not_track if current_iso else None,
+                port_scan_protection=current_iso.port_scan_protection if current_iso else None,
+                port_scan_allowlist=current_iso.port_scan_allowlist if current_iso else None,
+                startup_urls=current_iso.startup_urls if current_iso else None,
                 install_webrtc_guard=current_iso.install_webrtc_guard if current_iso else None,
                 window_size=current_iso.window_size if current_iso else None,
             )
@@ -1000,20 +1334,29 @@ class ProfileManager:
                 raise ValueError("This profile has no pinned machine yet; launch it once first.")
 
             policy, _ = self.active_policy()
-            target_major = policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR
+            iso = parse_isolation(profile.isolation_config)
+            fam = iso.kernel_family if iso else "chromium"
+            brand = iso.kernel_brand if iso else "chrome"
+            target_major = (
+                (policy.recommended_camoufox_major or DEFAULT_FIREFOX_MAJOR)
+                if fam == "firefox"
+                else (policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR)
+            )
             before = browser_major(profile.fingerprint)
             p_os = pinned_os(profile.fingerprint) or profile.browser_settings.os
             profile.fingerprint = refresh_chrome_version(
                 profile.fingerprint,
                 target_major=target_major,
                 os_hint=p_os,
+                kernel_family=fam,
+                kernel_brand=brand,
             )
             after = browser_major(profile.fingerprint)
             new_hash = compute_fingerprint_hash(profile.fingerprint)
             profile.fingerprint_hash = new_hash
 
-            iso = parse_isolation(profile.isolation_config)
             if iso is not None:
+                iso.kernel_version = target_major
                 iso.pinned_fingerprint = dict(profile.fingerprint)
                 iso.fingerprint_hash = new_hash
                 profile.isolation_config = iso.model_dump(mode="json")
@@ -1208,6 +1551,7 @@ class ProfileManager:
             raise ProfileLocked(profile_id, lease[0])
 
         network = None
+        external_proc = None
         current_ip: str | None = None
         current_country: str | None = None
         current_city: str | None = None
@@ -1225,19 +1569,23 @@ class ProfileManager:
                 iso = parse_isolation(profile.isolation_config) or isolation_from_legacy_row(
                     profile.browser_settings.model_dump(), profile.fingerprint, policy
                 )
+                existing_payload = getattr(existing_session, "session_payload", None) or {}
+                existing_kernel = existing_payload.get("kernel")
+                existing_mode = existing_payload.get("launch_mode", "embedded")
                 return compile_session_payload(
                     profile,
                     iso,
                     policy,
                     network=active_net,
-                    exit_ip=active_net.exit_ip if active_net else profile.last_exit_ip,
-                    exit_country=(
-                        getattr(active_net, "exit_country", None)
-                        if active_net
-                        else profile.last_exit_country
-                    ),
+                    exit_ip=active_net.exit_ip if active_net else None,
+                    exit_country=getattr(active_net, "exit_country", None),
                     exit_city=getattr(active_net, "exit_city", None) if active_net else None,
                     include_proxy_secrets=include_proxy_secrets,
+                    kernel_descriptor=existing_kernel
+                    if isinstance(existing_kernel, dict)
+                    else None,
+                    launch_mode="external" if existing_mode == "external" else "embedded",
+                    process_id=getattr(existing_session, "process_id", None),
                 )
 
             network = await self.network.prepare(profile_id)
@@ -1289,10 +1637,19 @@ class ProfileManager:
             else:
                 iso = parsed_iso
 
-            target_major = policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR
+            target_major = (
+                (iso.kernel_version or policy.recommended_camoufox_major or DEFAULT_FIREFOX_MAJOR)
+                if iso.kernel_family == "firefox"
+                else (iso.kernel_version or policy.recommended_chrome_major or DEFAULT_CHROME_MAJOR)
+            )
             if profile.fingerprint:
                 pin = normalize_pinned_fingerprint(
-                    dict(profile.fingerprint), os_hint=iso.os, chrome_major=target_major
+                    dict(profile.fingerprint),
+                    os_hint=iso.os,
+                    chrome_major=target_major,
+                    kernel_family=iso.kernel_family,
+                    kernel_brand=iso.kernel_brand,
+                    kernel_version=iso.kernel_version,
                 )
                 iso.pinned_fingerprint = pin
                 iso.fingerprint_hash = compute_fingerprint_hash(pin)
@@ -1308,12 +1665,30 @@ class ProfileManager:
                     policy=policy,
                     existing_preset_ids=preset_ids,
                     existing_signatures=signatures,
+                    kernel_family=iso.kernel_family,
+                    kernel_brand=iso.kernel_brand,
+                    kernel_version=iso.kernel_version,
+                    kernel_id=iso.kernel_id,
+                    os_version=iso.os_version,
+                    architecture=iso.architecture,
                     webrtc_policy=iso.webrtc_policy,
                     canvas_policy=iso.canvas_policy,
+                    webgl_policy=iso.webgl_policy,
+                    audio_policy=iso.audio_policy,
+                    client_rects_policy=iso.client_rects_policy,
+                    fonts_policy=iso.fonts_policy,
+                    media_devices_policy=iso.media_devices_policy,
+                    speech_voices_policy=iso.speech_voices_policy,
                     locale_mode=iso.locale_mode,
                     languages=iso.languages,
                     timezone_mode=iso.timezone_mode,
                     timezone=iso.timezone,
+                    geolocation_mode=iso.geolocation_mode,
+                    geolocation=iso.geolocation,
+                    do_not_track=iso.do_not_track,
+                    port_scan_protection=iso.port_scan_protection,
+                    port_scan_allowlist=iso.port_scan_allowlist,
+                    startup_urls=iso.startup_urls,
                     install_webrtc_guard=iso.install_webrtc_guard,
                     window_size=iso.window_size,
                 )
@@ -1322,6 +1697,41 @@ class ProfileManager:
 
             profile.isolation_config = iso.model_dump(mode="json")
             profile.fingerprint_hash = iso.fingerprint_hash or profile.fingerprint_hash
+
+            # Resolve runtime browser kernel (embedded Chromium vs external Camoufox/Firefox/Chrome)
+            kernel_registry = KernelRegistry(self.storage.db._connection)
+            resolved_kernel = kernel_registry.resolve_for_isolation(
+                kernel_family=iso.kernel_family,
+                kernel_brand=iso.kernel_brand,
+                kernel_version=iso.kernel_version,
+                kernel_id=iso.kernel_id,
+            )
+            self._align_gecko_version_to_runtime(
+                profile, iso, resolved_kernel.family, resolved_kernel.major
+            )
+
+            internal_payload = compile_session_payload(
+                profile,
+                iso,
+                policy,
+                network=network,
+                exit_ip=current_ip,
+                exit_country=current_country,
+                exit_city=current_city,
+                include_proxy_secrets=True,
+                kernel_descriptor=resolved_kernel.model_dump(),
+                launch_mode=resolved_kernel.launch_mode,
+            )
+
+            external_proc = None
+            if resolved_kernel.launch_mode == "external":
+                external_proc = await launch_external_kernel(
+                    profile_id=profile_id,
+                    profile_dir=profile_dir,
+                    kernel=resolved_kernel,
+                    payload=internal_payload,
+                    policy=policy,
+                )
 
             payload = compile_session_payload(
                 profile,
@@ -1332,6 +1742,9 @@ class ProfileManager:
                 exit_country=current_country,
                 exit_city=current_city,
                 include_proxy_secrets=include_proxy_secrets,
+                kernel_descriptor=resolved_kernel.model_dump(),
+                launch_mode=resolved_kernel.launch_mode,
+                process_id=external_proc.pid if external_proc is not None else None,
             )
 
             profile.last_used = datetime.now()
@@ -1348,17 +1761,30 @@ class ProfileManager:
                 UsageStats(
                     profile_id=profile_id,
                     action="launch_browser",
-                    details={"engine": "embedded-chromium"},
+                    details={
+                        "engine": resolved_kernel.id,
+                        "kernel_family": resolved_kernel.family,
+                        "launch_mode": resolved_kernel.launch_mode,
+                    },
                 )
             )
 
             self.browser_sessions.start_heartbeat()
-            await self.browser_sessions.launch(
-                profile_id,
-                payload,
-                on_exit=self._on_browser_exit,
-                network=network,
-            )
+            if external_proc is not None:
+                await self.browser_sessions.launch(
+                    profile_id,
+                    payload,
+                    on_exit=self._on_browser_exit,
+                    network=network,
+                    external_process=external_proc,
+                )
+            else:
+                await self.browser_sessions.launch(
+                    profile_id,
+                    payload,
+                    on_exit=self._on_browser_exit,
+                    network=network,
+                )
 
             if network is not None and network.exit_ip:
                 await self.storage.set_last_exit(
@@ -1369,6 +1795,13 @@ class ProfileManager:
                 )
             return payload
         except (Exception, asyncio.CancelledError):
+            if external_proc is not None:
+                owner = self.browser_sessions.active_sessions.get(profile_id)
+                if owner is None or owner.external_process is not external_proc:
+                    try:
+                        await external_proc.close()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"Failed to stop external kernel for {profile_id}: {exc}")
             if network is not None:
                 owner = self.browser_sessions.active_sessions.get(profile_id)
                 if owner is None or owner.network is not network:
@@ -1379,6 +1812,41 @@ class ProfileManager:
             if not self.browser_sessions.is_live(profile_id):
                 await self._release_lease_quietly(profile_id)
             raise
+
+    @staticmethod
+    def _align_gecko_version_to_runtime(
+        profile: Profile,
+        iso: ProfileIsolation,
+        kernel_family: str,
+        runtime_major: int | None,
+    ) -> None:
+        """Make the pinned Firefox UA report the Gecko release that will actually run.
+
+        Without this a profile with no recorded kernel version keeps the default
+        ``Firefox/136`` UA while e.g. Camoufox 156 launches, and the claimed version
+        contradicts the engine's real JS/CSS feature set.
+        """
+        if kernel_family != "firefox" or not runtime_major:
+            return
+        pin = dict(iso.pinned_fingerprint or profile.fingerprint or {})
+        ua = pin.get("user_agent")
+        if not isinstance(ua, str) or not ua:
+            return
+        aligned_ua = align_firefox_user_agent(ua, runtime_major)
+        if aligned_ua == ua and pin.get("kernel_version") == runtime_major:
+            return
+        pin["user_agent"] = aligned_ua
+        if "navigator.userAgent" in pin:
+            pin["navigator.userAgent"] = aligned_ua
+        pin["chrome_major"] = runtime_major
+        pin["kernel_version"] = runtime_major
+        if iso.kernel_version is not None:
+            iso.kernel_version = runtime_major
+        iso.pinned_fingerprint = pin
+        iso.fingerprint_hash = compute_fingerprint_hash(pin)
+        profile.fingerprint = pin
+        profile.isolation_config = iso.model_dump(mode="json")
+        profile.fingerprint_hash = iso.fingerprint_hash or profile.fingerprint_hash
 
     async def release_session(self, profile_id: str) -> dict[str, Any]:
         """Stop the profile's dedicated proxy runtime, untrack session, and release lease."""

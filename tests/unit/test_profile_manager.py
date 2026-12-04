@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,8 @@ async def test_launching_an_unknown_profile_says_so(profile_manager):
 @pytest.mark.asyncio
 async def test_prepare_and_release_session_are_idempotent_and_replay_pin(profile_manager):
     profile = await pin(profile_manager, await profile_manager.create_profile(name="p"))
+    # A profile switched from a node still remembers its last measured node exit.
+    await profile_manager.storage.set_last_exit(profile.id, "192.0.2.9", "US", datetime.now())
 
     first = await profile_manager.prepare_session(profile.id)
     assert first["status"] == "ready"
@@ -179,6 +182,11 @@ async def test_prepare_and_release_session_are_idempotent_and_replay_pin(profile
 
     again = await profile_manager.launch_browser(profile.id)
     assert again["status"] == "already_running"
+    for payload in (first, again["camoufox_options"]):
+        assert payload["proxy"] is None
+        assert payload["exit_ip"] is None
+        assert payload["exit_country"] is None
+    assert profile_manager.network.runtimes == {}
 
     released = await profile_manager.release_session(profile.id)
     assert released["status"] == "closed"

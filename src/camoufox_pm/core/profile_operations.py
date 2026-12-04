@@ -3,12 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from .leases import ProfileLocked, make_lease_holder
 from .process_lock import profile_lock
+
+_FIREFOX_RUNTIME_FILES = frozenset({"lock", ".parentlock", "parent.lock"})
+_BROWSER_RUNTIME_FILES = {
+    Path("."): _FIREFOX_RUNTIME_FILES,  # Legacy Firefox profiles live at the root.
+    Path("gecko-profile"): _FIREFOX_RUNTIME_FILES,
+    Path("chromium-external"): frozenset(
+        {
+            "SingletonLock",
+            "SingletonSocket",
+            "SingletonCookie",
+            "RunningChromeVersion",
+            "DevToolsActivePort",
+        }
+    ),
+}
+
+
+def copy_profile_data(source: Path, destination: Path) -> None:
+    """Copy browser data, excluding runtime artifacts and refusing other symlinks."""
+
+    def ignore_runtime_files(directory: str, names: list[str]) -> frozenset[str]:
+        parent = Path(directory)
+        relative = parent.relative_to(source)
+        ignored = _BROWSER_RUNTIME_FILES.get(relative, frozenset()).intersection(names)
+        for name in names:
+            # Only exact browser-root artifacts are disposable. Never follow
+            # their targets, and keep nested site/extension assets with these names.
+            if name not in ignored and (parent / name).is_symlink():
+                raise ValueError(
+                    "Cannot clone profile data containing symbolic links: "
+                    f"{(relative / name).as_posix()}"
+                )
+        return ignored
+
+    shutil.copytree(source, destination, dirs_exist_ok=True, ignore=ignore_runtime_files)
 
 
 def profile_data_path(manager: Any, profile: Any) -> Path:
